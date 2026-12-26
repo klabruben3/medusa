@@ -164,14 +164,17 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "encrypted_pdf")
 
 
+def mocked_provider_review():
+    # Only for tests with fully mocked providers. Never applied to a running service.
+    review = {f"AI_GROQ_{name}_VERIFIED": "true" for name in
+              ("NO_TRAINING", "RETENTION", "INTERNATIONAL_TRANSFER", "MINOR_SAFEGUARDS")}
+    review["AI_GROQ_REVIEW_REFERENCE"] = "synthetic-unit-fixture-only"
+    return patch.dict("os.environ", review)
+
+
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        # These provider calls are fully mocked. Exercise the admitted branch
-        # without attesting to a real account review or changing runtime settings.
-        review = {f"AI_GROQ_{name}_VERIFIED": "true" for name in
-                  ("NO_TRAINING", "RETENTION", "INTERNATIONAL_TRANSFER", "MINOR_SAFEGUARDS")}
-        review["AI_GROQ_REVIEW_REFERENCE"] = "synthetic-unit-fixture-only"
-        self.review_fixture = patch.dict("os.environ", review)
+        self.review_fixture = mocked_provider_review()
         self.review_fixture.start()
         self.addCleanup(self.review_fixture.stop)
 
@@ -230,6 +233,7 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SecurityTests(unittest.TestCase):
+    @mocked_provider_review()
     def test_pdf_to_review_response_full_pipeline(self):
         data = io.BytesIO()
         pdf = canvas.Canvas(data)

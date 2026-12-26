@@ -139,6 +139,54 @@ async def uploaded_documents(request, job_id, accept=None):
                 temporary.close()
 
 
+IRIS_TYPES = {
+    "image/png": "page.png",
+    "image/jpeg": "page.jpg",
+    "application/pdf": "page.pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "page.docx",
+}
+IRIS_MAX_BYTES = 10 * 1024 * 1024
+
+
+@app.post("/iris/attachments/text")
+async def iris_attachment(request: Request):
+    """Read one anonymous file in the isolated parser. No model, module or saved job."""
+    headers = {"Cache-Control": "private, no-store"}
+    admitted = False
+    try:
+        mime = request.headers.get("content-type", "").partition(";")[0].lower().strip()
+        if mime not in IRIS_TYPES:
+            raise DocumentError("Unsupported file type.", 415, "unsupported_file")
+        owner = await authorize(request)
+        if owner in active_jobs or len(active_jobs) >= int(os.getenv("MAX_CONCURRENT_EXTRACTIONS", "1")):
+            raise DocumentError("Try again shortly.", 429, "rate_limited")
+        active_jobs.add(owner)
+        admitted = True
+        data = bytearray()
+        async with asyncio.timeout(45):
+            async for part in request.stream():
+                if len(data) + len(part) > IRIS_MAX_BYTES:
+                    raise DocumentError("Use a file under 10 MB.", 413, "file_too_large")
+                data.extend(part)
+        if not data:
+            raise DocumentError("Empty file.", 422, "empty_document")
+        source, notes = await blocking_job(extract_source, IRIS_TYPES[mime], bytes(data), mime)
+        text = source["text"].replace("\x00", "").strip()
+        if not text:
+            raise DocumentError("No readable text.", 422, "empty_document")
+        return JSONResponse({"text": text[:8000], "truncated": len(text) > 8000,
+                             "review": bool(notes)}, headers=headers)
+    except DocumentError as exc:
+        return JSONResponse({"code": exc.code}, status_code=exc.status, headers=headers)
+    except TimeoutError:
+        return JSONResponse({"code": "timeout"}, status_code=504, headers=headers)
+    except Exception:
+        return JSONResponse({"code": "unreadable"}, status_code=422, headers=headers)
+    finally:
+        if admitted:
+            active_jobs.discard(owner)
+
+
 @app.post("/process-documents", response_model=ExtractionResult, response_model_exclude_none=True)
 async def main(request: Request):
     job_id, started, owner = uuid4().hex, monotonic(), None
