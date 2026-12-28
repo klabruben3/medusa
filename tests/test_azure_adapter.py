@@ -79,3 +79,17 @@ class Azure(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(DocumentError) as err:
                     await azure.extract(self.target,data)
                 self.assertEqual(err.exception.status,409)
+
+    def test_guide_scope_and_page_limits(self):
+        digest = "a" * 64
+        with patch.dict(os.environ, {"AZURE_GUIDE_SHA256": digest}):
+            self.assertFalse(azure.approved_guide(digest, "identity"))
+            self.assertFalse(azure.approved_guide("b" * 64, "full"))
+            self.assertTrue(azure.approved_guide(digest, "full"))
+        with patch.dict(os.environ, {"AZURE_GUIDE_SHA256": ",".join([digest]*3)}):
+            self.assertFalse(azure.approved_guide(digest, "full"))
+        target = Target("qa", "session", "draft", "full")
+        self.assertEqual(azure.guide_result(target, result(["a"], ["b"]))["guidePages"], [["a"], ["b"]])
+        for pages in [(["a"],), (["a"], []), (["a"], ["b"], ["c"])]:
+            with self.assertRaises(ValueError):
+                azure.guide_result(target, result(*pages))

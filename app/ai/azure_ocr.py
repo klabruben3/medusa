@@ -1,4 +1,4 @@
-"""Private synthetic F0 pilot. No fallback to a billed provider."""
+"""Private approved-file F0 pilot. No fallback to a billed provider."""
 import asyncio
 import hashlib
 import json
@@ -60,18 +60,42 @@ async def submit(data, transport=None):
         raise TimeoutError()
 
 
+def approved_guide(digest, scope):
+    # Optional, separate gate. No filenames, answer keys or document hashes in source.
+    approved = os.getenv("AZURE_GUIDE_SHA256", "").split(",")
+    return scope == "full" and len(approved) <= 2 and digest in approved and len(digest) == 64
+
+
+def guide_result(target, result):
+    doc = result["analyzeResult"]
+    if result.get("status") != "succeeded" or doc["modelId"] != "prebuilt-layout" or len(doc["pages"]) != 2:
+        raise ValueError("Expected two guide pages")
+    pages = []
+    for index, page in enumerate(doc["pages"], 1):
+        if page["pageNumber"] != index or not 1 <= len(page["lines"]) <= 300:
+            raise ValueError("Invalid guide page")
+        lines = [" ".join(line["content"].split()) for line in page["lines"]]
+        if sum(map(len, lines)) > 16000 or not any(lines):
+            raise ValueError("Invalid guide text")
+        pages.append(lines)
+    blank = dict(status="missing", evidence=[], value=None)
+    return dict(target=vars(target).copy(), source="Azure Layout / approved guide",
+                guidePages=pages, identity=dict(module_code=blank, module_name=blank), assessments=[])
+
+
 async def extract(target, content, transport=None):
     _, ledger = configuration(target.owner)
     digest = hashlib.sha256(content).hexdigest()
-    if digest not in TRIAL or not 0 < len(content) <= LIMIT:
-        raise DocumentError("Approved synthetic files only.", 403, "restricted")
-    name, pages = TRIAL[digest]
+    guide = approved_guide(digest, target.scope)
+    if (digest not in TRIAL and not guide) or not 0 < len(content) <= LIMIT:
+        raise DocumentError("Approved files only.", 403, "restricted")
+    name, pages = ("guide.pdf", 2) if guide else TRIAL[digest]
     if pages not in (1, 2):
         raise DocumentError("Page limit.", 422, "page_limit")
     await asyncio.to_thread(reserve, ledger, "azure-f0", 40, digest, pages)
     try:
         result = await asyncio.wait_for(submit(content, transport), 115)
-        value = await asyncio.to_thread(proposal, target, "Azure Layout / " + name, pages, result)
+        value = guide_result(target, result) if guide else await asyncio.to_thread(proposal, target, "Azure Layout / " + name, pages, result)
         await asyncio.to_thread(verify_charge, ledger, "azure-f0", digest)
         return value
     except (TimeoutError, httpx.TimeoutException):
