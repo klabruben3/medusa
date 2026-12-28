@@ -12,6 +12,8 @@ from groq import APIError, RateLimitError, APITimeoutError
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
+from .ai import azure_ocr
+from .ai.document_proposals import Target
 from .ai.generate_module import create_module
 from .types.schema import ExtractionResult
 from .utils.auth import authorize
@@ -243,6 +245,12 @@ def prune_jobs():
 
 async def execute_job(job, files, form):
     try:
+        if "proposal" in job:
+            provider = azure_ocr
+            content = await files[0].read(provider.LIMIT + 1)
+            result = await asyncio.wait_for(provider.extract(job["proposal"], content), 140)
+            job.update(status="completed", result=result)
+            return
         result = await asyncio.wait_for(process_documents(files, job["id"]), JOB_TIMEOUT)
         job.update(status="completed", result=result.model_dump(exclude_none=True))
     except DocumentError as exc:
@@ -270,7 +278,8 @@ async def execute_job(job, files, form):
         # Notification persistence runs on the server even if the browser/app
         # closed. A lost process is later marked unconfirmed by the journal.
         try:
-            await job_journal.finish(job)
+            if "proposal" not in job:
+                await job_journal.finish(job)
         finally:
             active_jobs.discard(job["owner"])
         # Expire without depending on another request arriving to trigger pruning.
@@ -279,6 +288,33 @@ async def execute_job(job, files, form):
 
 @app.post("/extractions", status_code=202)
 async def start_extraction(request: Request):
+    return await admit(request)
+
+
+@app.get("/document-proposals/access")
+async def proposal_access(request: Request):
+    # Capability is advisory only. Admission and extraction both enforce ownership.
+    try:
+        owner = await authorize(request, consume_quota=False)
+        azure_ocr.configuration(owner)
+    except DocumentError:
+        return JSONResponse({"available": False}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"available": True, "owner": owner}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/document-proposals", status_code=202)
+async def start_proposal(request: Request, scope: str, draft: str, request_id: str, provider: str = "azure"):
+    from uuid import UUID
+    try:
+        if provider != "azure" or scope not in {"identity", "assessments", "full"} or any(
+                str(UUID(value)) != value for value in (draft, request_id)):
+            raise ValueError
+    except ValueError:
+        return JSONResponse({"code": "invalid_target"}, status_code=400)
+    return await admit(request, (draft, request_id, scope), provider)
+
+
+async def admit(request, proposal=None, provider="azure"):
     owner, transferred, admitted = None, False, False
     try:
         owner = await authorize(request, consume_quota=False)
@@ -287,18 +323,26 @@ async def start_extraction(request: Request):
             raise DocumentError("Extraction is busy. Please retry shortly.", 429, "rate_limited")
         active_jobs.add(owner)
         admitted = True
-        await authorize(request)  # Charge once, never on polling.
+        adapter = azure_ocr
+        mode = adapter.configuration(owner)[0] if proposal else None
+        if mode != "trial":
+            await authorize(request)  # Charge once, never on polling.
         job_id = uuid4().hex
         async def accept(files, form):
             nonlocal transferred
             if not files or len(files) > MAX_FILES:
                 raise DocumentError("Upload between 1 and 10 documents.", 413, "file_count")
             job = {"id": job_id, "owner": owner, "status": "processing", "created": monotonic()}
-            job["journal"] = await job_journal.start(request, job_id, len(files))
+            if proposal:
+                if len(files) != 1 or not files[0].size or files[0].size > adapter.LIMIT:
+                    raise DocumentError("Use one document within the provider size limit.", 413, "size")
+                job["proposal"] = Target(owner, *proposal)
+            else:
+                job["journal"] = await job_journal.start(request, job_id, len(files))
             job["task"] = asyncio.create_task(execute_job(job, files, form))
             extraction_jobs[job_id] = job
             transferred = True
-            return JSONResponse({"jobId": job_id, "status": "processing", "durable": job["journal"] is not None}, status_code=202)
+            return JSONResponse({"jobId": job_id, "status": "processing", "durable": job.get("journal") is not None}, status_code=202)
         return await uploaded_documents(request, job_id, accept=accept)
     except DocumentError as exc:
         return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=exc.status)
