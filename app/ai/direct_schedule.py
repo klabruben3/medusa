@@ -228,14 +228,18 @@ def course_document(text, assessment_only):
             return value.upper().translate(str.maketrans("ILOSBG", "110586"))
         for month, first, last, number in re.findall(
                 r"\b(January|February|March|April|May|June|July|August|September|October|November|December)"
-                r"[\s|]+[S5]U\s*([\dILOSBG]{1,2})\s*[-–—−]\s*[S5]U\s*([\dILOSBG]{1,2})[\s|]+TEST\s*(\d{1,2})\b", clean, re.I):
+                r"[\s|]+[S5$]U\s*([\dILOSBG?]{1,2})\s*[-–—−]\s*[S5$]U\s*([\dILOSBG?]{1,2})[\s|]+TEST\s*(\d{1,2})\b", clean, re.I):
             first, last = unit_number(first), unit_number(last)
             name = f"Test {number}"
-            if int(first) > int(last) or any(a.name.startswith(name + " (") for a in items):
+            if any(a.name.startswith(name + " (") for a in items):
                 return None
+            units = None
+            if first.isdigit() and last.isdigit() and 0 < int(first) <= int(last):
+                units = f"SU{first}–SU{last}"
+            else:
+                evidence.insert(0, f"{name} has unclear study units. Check the original before entering them.")
             items.append(AssessmentComponent(id=f"proposal-{len(items)}", type="class-test",
-                name=name, studyUnits=f"SU{first}–SU{last}", weight=-1, maxScore=-1))
-            items[-1].name = f"{name} ({month.title()})"
+                name=f"{name} ({month.title()})", studyUnits=units, weight=-1, maxScore=-1))
     if items:
         return AssessmentDraft(code=code, assessments=items, conflicts=[], warnings=[
             NOTICE, "Verify the academic year, assessment section, maximum marks and weights. Month labels do not set deadlines.", *evidence[:12]])

@@ -84,3 +84,9 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
         draft = direct_schedule([{"text":source}], True)
         self.assertEqual([x.studyUnits for x in draft.assessments], ["SU1–SU3", "SU4–SU6", "SU7–SU8"])
         self.assertTrue(any("SU4—SUG" in note for note in draft.warnings))
+
+    def test_unclear_range_never_overwrites_study_units(self):
+        source = "STAT210\nApril $U4-SU6 TEST 2\nMay SU?-SU3 TEST 3"
+        draft = direct_schedule([{"text":source}], True)
+        self.assertEqual([x.studyUnits for x in draft.assessments], ["SU4–SU6", None])
+        self.assertTrue(any("unclear" in note for note in draft.warnings))

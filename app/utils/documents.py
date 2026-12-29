@@ -39,7 +39,7 @@ def compact_grid(image):
     w, h = image.size
     if not (320 <= w <= 2200 and 160 <= h <= 3200):
         return None
-    gray = image.convert("L")
+    gray = image.convert("RGB").getchannel("G")
     dark = gray.point(lambda v: 255 if v < 105 else 0)
     projection = dark.resize((1, h), Image.Resampling.BOX)
     rules = [y for y in range(h) if projection.getpixel((0, y)) > 195]
@@ -58,9 +58,9 @@ def compact_grid(image):
         # Remove vertical borders. Keep normal character strokes.
         columns = dark.crop((0, a, w, b)).resize((w, 1), Image.Resampling.BOX)
         for x in range(w):
-            if columns.getpixel((x, 0)) > 245:
+            if columns.getpixel((x, 0)) > 222:
                 band.paste(255, (x, 0, x+1, b-a))
-        ink = band.point(lambda v: 0 if v < 142 else 255)
+        ink = band.point(lambda v: min(255, round(v * 1.16)))
         if ink.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)) > 130:
             strips.append(ink)
     height = sum(s.height+10 for s in strips)+10
@@ -71,7 +71,7 @@ def compact_grid(image):
     for strip in strips:
         out.paste(strip, (10, y))
         y += strip.height+10
-    return out.resize((out.width*3, out.height*3), Image.Resampling.LANCZOS)
+    return out.resize((out.width*4, out.height*4), Image.Resampling.LANCZOS)
 
 
 def ocr(image, *, grid=False):
@@ -280,7 +280,7 @@ def extract_source(name, data, mime=None, *, assessment_only=False):
                     summary = ocr(grid, grid=True)
                     if (re.search(r"\b[A-Z]{4}\s?\d{3}\b", summary)
                             and re.search(r"\bTEST\s*\d", summary, re.I)
-                            and re.search(r"\bSU\s*\d", summary, re.I)):
+                            and re.search(r"[S5$]U\s*\d", summary, re.I)):
                         blocks.ocr_text(summary, 1)
                         notes.append("Only single-line timetable summaries were read. Check longer rows separately.")
                 if not blocks.items:
