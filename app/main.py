@@ -14,7 +14,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .ai import azure_ocr
 from .ai.document_proposals import Target
-from .ai.generate_module import create_module
+from .ai.generate_module import create_module, create_assessments
 from .types.schema import ExtractionResult
 from .utils.auth import authorize
 from .utils.documents import DocumentError, MAX_FILE_BYTES, MAX_TOTAL_BYTES, MAX_FILES, MAX_TEXT
@@ -69,7 +69,7 @@ def groq_failure(exc, job_id):
     return JSONResponse({"detail": message, "code": code}, status_code=502)
 
 
-async def process_documents(files: list[UploadFile], job_id=None):
+async def process_documents(files: list[UploadFile], job_id=None, *, assessment_only=False):
     if not files or len(files) > MAX_FILES:
         raise DocumentError(f"Upload between 1 and {MAX_FILES} documents.", 413, "file_count")
     sources, warnings, total = [], [], 0
@@ -91,14 +91,15 @@ async def process_documents(files: list[UploadFile], job_id=None):
                     max((b["page"] for b in blocks), default=0), (monotonic() - started) * 1000)
         if sum(len(s["text"]) for s in sources) > MAX_TEXT:
             raise DocumentError("Combined document text is too large. Split the upload.", 413, "text_too_large")
-    result = await create_module(sources, job_id)
+    extract = create_assessments if assessment_only else create_module
+    result = await extract(sources, job_id)
     result.warnings = list(dict.fromkeys(warnings + result.warnings))
     return result
 
 
 @app.get("/")
 async def root():
-    return {"status": "ok", "service": "academiq-api", "extractionVersion": 2,
+    return {"status": "ok", "service": "academiq-api", "assessmentExtractionVersion": 1, "extractionVersion": 2,
             "documentJournalVersion": 1, "durableJobsEnabled": job_journal.enabled(),
             "documentParserVersion": 1, "ocrBinaryAvailable": shutil.which('tesseract') is not None,
             "providerReviewVersion": 2, "documentEvidenceVersion": 1}
@@ -251,7 +252,8 @@ async def execute_job(job, files, form):
             result = await asyncio.wait_for(provider.extract(job["proposal"], content), 140)
             job.update(status="completed", result=result)
             return
-        result = await asyncio.wait_for(process_documents(files, job["id"]), JOB_TIMEOUT)
+        options = {"assessment_only": True} if job.get("assessment_only") else {}
+        result = await asyncio.wait_for(process_documents(files, job["id"], **options), JOB_TIMEOUT)
         job.update(status="completed", result=result.model_dump(exclude_none=True))
     except DocumentError as exc:
         logger.warning("stage=job_failed job=%s code=%s", job["id"], exc.code)
@@ -287,8 +289,10 @@ async def execute_job(job, files, form):
 
 
 @app.post("/extractions", status_code=202)
-async def start_extraction(request: Request):
-    return await admit(request)
+async def start_extraction(request: Request, scope: str = "module"):
+    if scope not in {"module", "assessments"}:
+        return JSONResponse({"code": "invalid_target"}, status_code=400)
+    return await admit(request, assessment_only=scope == "assessments")
 
 
 @app.get("/document-proposals/access")
@@ -314,7 +318,7 @@ async def start_proposal(request: Request, scope: str, draft: str, request_id: s
     return await admit(request, (draft, request_id, scope), provider)
 
 
-async def admit(request, proposal=None, provider="azure"):
+async def admit(request, proposal=None, provider="azure", *, assessment_only=False):
     owner, transferred, admitted = None, False, False
     try:
         owner = await authorize(request, consume_quota=False)
@@ -337,8 +341,10 @@ async def admit(request, proposal=None, provider="azure"):
                 if len(files) != 1 or not files[0].size or files[0].size > adapter.LIMIT:
                     raise DocumentError("Use one document within the provider size limit.", 413, "size")
                 job["proposal"] = Target(owner, *proposal)
-            else:
+            elif not assessment_only:
+                # Assessment drafts belong to the open editor. Only full modules can be restored by Notifications.
                 job["journal"] = await job_journal.start(request, job_id, len(files))
+            job["assessment_only"] = assessment_only
             job["task"] = asyncio.create_task(execute_job(job, files, form))
             extraction_jobs[job_id] = job
             transferred = True

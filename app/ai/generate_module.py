@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 from groq import AsyncGroq
 from pydantic import ValidationError
 
-from ..types.schema import ExtractionResult, Module, FormulaComponent
+from ..types.schema import BaseModel, AssessmentComponent, ExtractionResult, Module, FormulaComponent
 from ..utils.documents import DocumentError
 from ..utils.validation import validate_module
 from .evidence import collect_evidence
@@ -49,13 +49,13 @@ Warn with filename/page about missing facts and real conflicts. Never silently c
 """
 
 
-async def run_worker(client, purpose, blocks, identity=None, feedback=None):
+async def run_worker(client, purpose, blocks, identity=None, feedback=None, *, assessment_only=False):
     from time import monotonic
     started = monotonic()
-    schema_type = PARTIALS[purpose]
+    schema_type = AssessmentDraft if assessment_only else PARTIALS[purpose]
     schema = schema_type.model_json_schema()
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT +
+        {"role": "system", "content": SYSTEM_PROMPT + (ASSESSMENT_SCOPE if assessment_only else "") +
          f"\nYour responsibility is {purpose}. Return ONLY your supplied schema fields. "
          "Record contradictory source facts in conflicts; do not choose a winner. "
          "Each warning/conflict should identify its source block/page. "
@@ -191,3 +191,38 @@ async def create_module(sources, ingestion_id=None):
             parts["grading"] = await run_worker(client, "grading", contexts["grading"], identity,
                                                 feedback=exc.validation_errors)
             return merge_parts(parts, notes)
+
+
+
+class AssessmentDraft(BaseModel):
+    code: str
+    assessments: list[AssessmentComponent]
+    warnings: list[str]
+    conflicts: list[str]
+
+
+ASSESSMENT_SCOPE = """
+Only extract individual scheduled assessments from this brief. A module title, code and complete
+grading plan are optional. Leave code empty if absent. Flag multiple current modules as a conflict.
+Include dates, end dates, availability, study units and times. Never infer a missing year from
+uploadYear. Use -1 for unknown weight or maximum. Do not assign category weights to individuals.
+"""
+
+
+async def create_assessments(sources, ingestion_id=None):
+    if not os.getenv("GROQ_API_KEY"):
+        raise DocumentError("Extraction is unavailable.", 503, "missing_groq_api_key")
+    async with AsyncGroq(timeout=60, max_retries=0) as client:
+        contexts, notes = await collect_evidence(client, sources)
+        blocks = list(contexts["grading"])
+        for block in contexts.get("identity", []):
+            if block not in blocks:
+                blocks.append(block)
+        result = await run_worker(client, "grading", blocks, assessment_only=True)
+    if not result.assessments:
+        raise DocumentError("No individual assessments found. Try a schedule or brief.", 422, "no_assessments")
+    for index, item in enumerate(result.assessments):
+        item.score = item.completed = None
+        item.id = f"proposal-{index}"
+    result.warnings = [*notes, *result.warnings]
+    return result

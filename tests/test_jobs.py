@@ -24,6 +24,54 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         extraction_jobs.clear()
         await self.client.aclose()
 
+    async def test_assessment_brief_without_module_or_formula(self):
+        from app.ai.generate_module import AssessmentDraft
+        item = sample().assessments[0]
+        item.score, item.completed = 9, True
+        item.studyUnits = "Unit 3"
+        response = AssessmentDraft(code="", assessments=[item], warnings=[], conflicts=[])
+        with patch("app.main.authorize", new=AsyncMock(return_value="owner")), \
+             patch("app.main.extract_source", return_value=({"text": "Unit 3"}, [])), \
+             patch("app.ai.generate_module.collect_evidence", new=AsyncMock(return_value=({"grading": []}, []))), \
+             patch("app.ai.generate_module.run_worker", new=AsyncMock(return_value=response)) as worker:
+            invalid = await self.client.post("/extractions?scope=anything")
+            self.assertEqual(invalid.status_code, 400)
+            started = await self.client.post("/extractions?scope=assessments", files={"files": ("brief.pdf", b"fixture")})
+            job_id = started.json()["jobId"]
+            await extraction_jobs[job_id]["task"]
+            result = (await self.client.get("/extractions/" + job_id)).json()["result"]
+            self.assertFalse(started.json()["durable"])
+            self.assertTrue(worker.await_args.kwargs["assessment_only"])
+            self.assertNotIn("module", result)
+            row = result["assessments"][0]
+            self.assertEqual(row["studyUnits"], "Unit 3")
+            self.assertNotIn("score", row)
+            self.assertNotIn("completed", row)
+
+    async def test_pdf_through_assessment_schema(self):
+        import io
+        from types import SimpleNamespace
+        from reportlab.pdfgen import canvas
+        from app.ai.generate_module import AssessmentDraft
+        buf = io.BytesIO()
+        pdf = canvas.Canvas(buf)
+        pdf.drawString(36, 600, "ABC123 Test 2 - Units 3 to 5 - 20 percent - 40 marks")
+        pdf.save()
+        item = sample().assessments[0]
+        item.name, item.studyUnits, item.weight, item.maxScore = "Test 2", "Units 3 to 5", 20, 40
+        draft = AssessmentDraft(code="ABC123", assessments=[item], warnings=[], conflicts=[])
+        async def complete(client, purpose, messages, schema, limit):
+            self.assertIn("Units 3 to 5", messages[-1]["content"])
+            self.assertEqual(schema["title"], "AssessmentDraft")
+            msg = SimpleNamespace(content=draft.model_dump_json())
+            return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=msg)])
+        with patch("app.main.authorize", new=AsyncMock(return_value="owner")), patch("app.ai.generate_module.complete", new=complete):
+            started = await self.client.post("/extractions?scope=assessments", files={"files": ("test.pdf", buf.getvalue(), "application/pdf")})
+            job_id = started.json()["jobId"]
+            await extraction_jobs[job_id]["task"]
+            result = (await self.client.get("/extractions/" + job_id)).json()["result"]
+            self.assertEqual(result["assessments"][0]["weight"], 20)
+
     async def test_owner_polling_no_extra_quota_and_upload_cleanup(self):
         handles = []
         async def process(files, job_id):
