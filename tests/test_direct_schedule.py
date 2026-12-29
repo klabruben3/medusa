@@ -1,0 +1,58 @@
+import json
+import unittest
+from unittest.mock import AsyncMock, patch
+from app.ai.direct_schedule import direct_schedule
+from app.utils.documents import DocumentError
+
+
+def sources(header, rows):
+    return [{"text": header, "blocks": [
+        {"type": "text", "content": header},
+        {"type": "table", "content": json.dumps({"rows": rows})}]}]
+
+
+class DirectTests(unittest.IsolatedAsyncioTestCase):
+    def test_window_and_deadline(self):
+        data = sources("Planning Schedule ABC123 2026", [
+            ["1", "2 – 6 March", "", "", "CT1 (2.3)\n& WA (2.4)", ""],
+            ["Quiz 1: SU 9 (Friday, 6 Mar)"]])
+        a,b,c = direct_schedule(data, True).assessments
+        self.assertEqual((a.dateAvailable, a.dateEnd, a.date), ("2026-03-02", "2026-03-06", None))
+        self.assertEqual((b.name,b.weight,b.maxScore), ("Assignment 1",-1,-1))
+        self.assertEqual((c.date,c.studyUnits), ("2026-03-06","9"))
+        self.assertIsNone(direct_schedule(data,False))
+        self.assertIsNone(direct_schedule(data*2,True))
+
+    def test_ambiguous_and_invalid_sources(self):
+        for heading in ["ABC123", "ABC123 2026 2027", "ABC123 DEF123 2026"]:
+            self.assertIsNone(direct_schedule(sources("Time Schedule "+heading,
+                              [["1","1 - 4 Feb","","","WA (2)"]]),True))
+        self.assertIsNone(direct_schedule(sources("Planning Schedule ABC123 2026",
+                          [["Quiz 2: SU 4 (Monday, 30 Feb)"]]),True))
+
+    def test_weighted_information_guide(self):
+        data=sources("ABC123 - Algebra: Information Document 2026\nPrerequisites: ABC111.\n"
+                     "Participation Mark 100% = (Tutorial Tests 10%) + (Semester Test 50%) + (Big Tests 40%).\n"
+                     "Final Module Mark = (PM x 50%) + (Exam x 50%).",
+                     [["Week 1","1 Feb - 4 Feb","","Big Test: Weeks 1-2","",""],
+                      ["","","","(20%)"],["","1 Mar - 5 Mar","","Test: Weeks 1-4 (50%)"],
+                      ["Week 8","2 Apr - 5 Apr","","Test: Week 5-7 (20%)"],
+                      ["","1 Jun - 4 Jun","","Exam 1"]])
+        m=direct_schedule(data,False).module
+        self.assertEqual([a.weight for a in m.assessments],[10,50,20,20])
+        self.assertEqual(m.assessments[-1].dateEnd,"2026-04-05")
+        self.assertEqual(m.participationFormula.minimumToPass,0)
+        self.assertIsNone(m.examDate)
+        self.assertEqual(m.examOpportunities[0].start,"2026-06-01")
+
+    async def test_review_refusal_only_uses_local_schedule(self):
+        from app.main import process_documents
+        from types import SimpleNamespace
+        file=SimpleNamespace(read=AsyncMock(return_value=b"test"),filename="a.pdf",content_type="application/pdf")
+        data=sources("Planning Schedule ABC123 2026",[["Quiz 1: SU 1 (Friday, 6 Mar)"]])[0]
+        for b in data["blocks"]:
+            b.update(page=1,metadata={"origin":"native"})
+        with patch("app.main.blocking_job",new=AsyncMock(return_value=(data,[]))),patch(
+            "app.main.create_assessments",new=AsyncMock(side_effect=DocumentError("blocked",503,"provider_review_required"))):
+            result=await process_documents([file],assessment_only=True)
+            self.assertEqual(result.assessments[0].date,"2026-03-06")

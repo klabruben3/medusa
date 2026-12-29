@@ -92,7 +92,16 @@ async def process_documents(files: list[UploadFile], job_id=None, *, assessment_
         if sum(len(s["text"]) for s in sources) > MAX_TEXT:
             raise DocumentError("Combined document text is too large. Split the upload.", 413, "text_too_large")
     extract = create_assessments if assessment_only else create_module
-    result = await extract(sources, job_id)
+    try:
+        result = await extract(sources, job_id)
+    except DocumentError as exc:
+        if exc.code != "provider_review_required":
+            raise
+        # No external calls or policy changes. Work only from parsed document blocks.
+        from .ai.direct_schedule import direct_schedule
+        result = direct_schedule(sources, assessment_only)
+        if result is None:
+            raise
     result.warnings = list(dict.fromkeys(warnings + result.warnings))
     return result
 
