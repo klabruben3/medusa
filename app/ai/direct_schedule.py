@@ -198,23 +198,42 @@ def direct_schedule(sources, assessment_only):
 def course_document(text, assessment_only):
     """Recognize edition covers, dated papers and month/unit plan rows."""
     clean = " ".join(text.split())
-    codes = {a + b for a, b in re.findall(r"\b([A-Z]{4})\s?(\d{3})\b", clean)}
+    identity = clean
+    if not assessment_only:
+        # Only exclude an explicitly bounded list. Other module mentions
+        # still make a single-module draft ambiguous.
+        identity = re.sub(
+            r"\bPrerequisites?:? [A-Z]{4} ?\d{3}(?:, [A-Z]{4} ?\d{3})* (?=Additional resources\b)",
+            "", clean)
+        # Native table rows are serialized as JSON, with empty merged cells.
+        identity = re.sub(
+            r'\[(?:"", )*"Prerequisites?:?", (?:"", )*"[A-Z]{4} ?\d{3}(?:, [A-Z]{4} ?\d{3})*"(?:, "")*\]',
+            "", identity)
+    codes = {a + b for a, b in re.findall(r"\b([A-Z]{4})\s?(\d{3})\b", identity)}
     if len(codes) != 1:
         return None
     code = codes.pop()
     if not assessment_only:
         cover = re.search(r"\b[A-Z]{4}\s?\d{3}\s+[A-Z]{3}\s+([A-Z][A-Z &,-]{4,110}?)\s+(?:Faculty of|Fakulteit)\b", clean[:600])
+        if not cover:
+            cover = re.match(
+                r"[A-Z]{4} ?\d{3} ([A-Z][A-Z &,-]{4,110}?) "
+                r"[A-Z][a-z]+(?: [A-Za-z]+){0,8} Sciences Study guide compiled by:", clean[:600])
         edition = set(re.findall(r"\b(20\d\d)(?: edition|-uitgawe)\b", clean, re.I))
         def minimum(pattern):
             values = set(re.findall(pattern, clean, re.I))
             return int(values.pop()) if len(values) == 1 else None
         final = minimum(r"(?:final module mark of at least|finale modulepunt van ten minste) (\d{1,2})%")
-        pm = minimum(r"(?:Participation mark: A minimum of|Deelnamepunt: minimum van) (\d{1,2})% (?:to obtain admission|om toelating)")
-        exam = minimum(r"(?:Examination sub-minimum|Eksamen-subminimum): (\d{1,2})%")
+        pm = minimum(r"(?:Participation mark(?:: | \()A minimum of|Deelnamepunt: minimum van) (\d{1,2})% (?:to obtain admission|om toelating)")
+        exam = minimum(r"(?:(?:Examination sub-minimum|Eksamen-subminimum):|Examination mark \(Sub minimum of) (\d{1,2})%")
         if not cover or len(edition) != 1 or None in (pm, exam, final):
             return None
         note = "Check the edition year and enter teaching dates from the plan. Confirm assessment weights and the final mark split before calculating grades."
-        module = Module(code=code, moduleId=code.lower(), name=cover[1].title(),
+        weights = None
+        if re.search(r"Each of the following marks will be 50% of the final mark: "
+                     r"• Participation mark \([^)]{1,120}\) • Examination mark \(Sub minimum of \d{1,2}%\)", clean, re.I):
+            weights = dict(participationWeight=50, examWeight=50)
+        module = Module(code=code, moduleId=code.lower(), finalMarkFormula=weights, name=cover[1].title(),
                         addedYear=int(edition.pop()), semesterStart="", semesterEnd="",
                         hasExam=True, participationFormula=dict(components=[], minimumToPass=pm),
                         passRequirements=dict(participationMin=pm, examMin=exam, finalMin=final),

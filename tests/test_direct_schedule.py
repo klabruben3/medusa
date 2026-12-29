@@ -67,6 +67,27 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.passRequirements.examMin, 35)
         self.assertIsNone(direct_schedule([{"text":cover + " 2024 edition"}], False))
 
+    def test_study_guide_prerequisites_and_parenthesized_marks(self):
+        guide = ("ABCD123 APPLIED MATHEMATICS Natural and Agricultural Sciences Study guide compiled by: "
+                 "Staff 2026 edition. Review date 2025. Prerequisites MATH111, PHYS111 Additional resources "
+                 "final module mark of at least 50% Each of the following marks will be 50% of the final mark: "
+                 "• Participation mark (A minimum of 40% to obtain admission to the examination.) "
+                 "• Examination mark (Sub minimum of 35%)")
+        module = direct_schedule([{"text": guide}], False).module
+        self.assertEqual((module.code, module.name, module.addedYear), ("ABCD123", "Applied Mathematics", 2026))
+        req = module.passRequirements
+        self.assertEqual((req.participationMin, req.examMin, req.finalMin), (40, 35, 50))
+        self.assertEqual((module.finalMarkFormula.participationWeight, module.finalMarkFormula.examWeight), (50, 50))
+        self.assertFalse(module.assessments or module.semesterStart or module.semesterEnd)
+        row = ["", "Prerequisites", "", "MATH111, PHYS111", "", ""]
+        native = guide.replace("Prerequisites MATH111, PHYS111", json.dumps({"rows": [row]}))
+        self.assertEqual(direct_schedule([{"text": native}], False).module, module)
+        self.assertIsNone(direct_schedule([{"text": native.replace("Prerequisites", "Courses")}], False))
+        for tail in (" PHYS111", " 2024 edition", " Examination sub-minimum: 45%"):
+            self.assertIsNone(direct_schedule([{"text": guide + tail}], False))
+        self.assertIsNone(direct_schedule([{"text": guide}], True))
+        self.assertIsNone(direct_schedule([{"text": guide.replace("will be 50%", "will be 60%")}], False).module.finalMarkFormula)
+
     def test_section_and_units(self):
         paper = "STAT 210 SEMESTER TEST - Session 2 2025/04/16 Page 1 of 3 Section 2 (Python)"
         row = direct_schedule([{"text":paper}], True).assessments[0]
