@@ -38,6 +38,19 @@ def schedule_rows(rows, year):
 
     for row in rows:
         line = " ".join(row).strip()
+        # Bilingual schedules often put the assessment in a merged cell.
+        slot = re.fullmatch(r"(\d{1,2})/(\d{1,2})\s*[-–—]\s*(\d{1,2})/(\d{1,2})", row[0] if row else "")
+        if slot:
+            d1,m1,d2,m2 = map(int, slot.groups())
+            start, end = date(year,m1,d1), date(year,m2,d2)
+            if end < start:
+                raise ValueError("reversed window")
+            for cell in row[1:]:
+                test = re.search(r"\bClass Test (\d+):\s*([\d., &–-]+)$", cell, re.I)
+                if test:
+                    add("Class Test " + test[1], "class-test", test[2],
+                        dict(dateAvailable=start.isoformat(), dateEnd=end.isoformat()))
+            continue
         if re.search(r"\bSemester Test on work of Study Guide Units\b", line, re.I):
             add("Semester test", "semester-test", re.split(r"Guide Units\s*", line, flags=re.I)[-1], interval(year, line))
             continue
@@ -169,7 +182,7 @@ def direct_schedule(sources, assessment_only):
         code, year = codes.pop(), int(years.pop())
         if not assessment_only:
             return module_plan(text, rows, year, code)
-        if not re.search(r"planning schedule|time schedule", combined, re.I):
+        if not re.search(r"planning schedule|time schedule|work schedule", combined, re.I):
             return None
         items = schedule_rows(rows, year)
         if items:
@@ -187,14 +200,14 @@ def course_document(text, assessment_only):
         return None
     code = codes.pop()
     if not assessment_only:
-        cover = re.search(r"\b[A-Z]{4}\s?\d{3}\s+[A-Z]{3}\s+([A-Z][A-Z &,-]{4,110}?)\s+Faculty of\b", clean[:600])
-        edition = set(re.findall(r"\b(20\d\d) edition\b", clean, re.I))
+        cover = re.search(r"\b[A-Z]{4}\s?\d{3}\s+[A-Z]{3}\s+([A-Z][A-Z &,-]{4,110}?)\s+(?:Faculty of|Fakulteit)\b", clean[:600])
+        edition = set(re.findall(r"\b(20\d\d)(?: edition|-uitgawe)\b", clean, re.I))
         def minimum(pattern):
             values = set(re.findall(pattern, clean, re.I))
             return int(values.pop()) if len(values) == 1 else None
-        final = minimum(r"final module mark of at least (\d{1,2})%")
-        pm = minimum(r"Participation mark: A minimum of (\d{1,2})% to obtain admission")
-        exam = minimum(r"Examination sub-minimum: (\d{1,2})%")
+        final = minimum(r"(?:final module mark of at least|finale modulepunt van ten minste) (\d{1,2})%")
+        pm = minimum(r"(?:Participation mark: A minimum of|Deelnamepunt: minimum van) (\d{1,2})% (?:to obtain admission|om toelating)")
+        exam = minimum(r"(?:Examination sub-minimum|Eksamen-subminimum): (\d{1,2})%")
         if not cover or len(edition) != 1 or None in (pm, exam, final):
             return None
         note = "Check the edition year and enter teaching dates from the plan. Confirm assessment weights and the final mark split before calculating grades."

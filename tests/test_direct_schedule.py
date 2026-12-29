@@ -90,3 +90,21 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
         draft = direct_schedule([{"text":source}], True)
         self.assertEqual([x.studyUnits for x in draft.assessments], ["SU4–SU6", None])
         self.assertTrue(any("unclear" in note for note in draft.warnings))
+
+    def test_afrikaans_edition_uses_the_edition_not_review_date(self):
+        cover = ("STAT 210 PAC INLEIDING TOT STATISTIEK Fakulteit Wetenskap "
+                 "2025-uitgawe. Hersieningsdatum 2024. finale modulepunt van ten minste 50% "
+                 "Deelnamepunt: minimum van 40% om toelating Eksamen-subminimum: 40%")
+        mod = direct_schedule([{"text":cover}], False).module
+        self.assertEqual((mod.addedYear, mod.name, mod.passRequirements.examMin),
+                         (2025, "Inleiding Tot Statistiek", 40))
+
+    def test_bilingual_work_schedule_does_not_duplicate_translations(self):
+        row = ["28/07 – 01/08", "", "3", "", "Klastoets 1: 1.6 Class Test 1: 1.6"]
+        draft = direct_schedule(sources("STAT210 Work Schedule 2025", [row]), True)
+        self.assertEqual(len(draft.assessments), 1)
+        test = draft.assessments[0]
+        self.assertEqual((test.name, test.dateAvailable, test.dateEnd, test.studyUnits),
+                         ("Class Test 1", "2025-07-28", "2025-08-01", "1.6"))
+        row[0] = "28/07 – 01/07"
+        self.assertIsNone(direct_schedule(sources("STAT210 Work Schedule 2025", [row]), True))
