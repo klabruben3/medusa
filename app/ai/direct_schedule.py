@@ -161,6 +161,26 @@ def module_plan(text, rows, year, code):
     return ExtractionResult(module=module, warnings=notes)
 
 
+def guide_draft(guide):
+    thresholds = guide["thresholds"]
+    weights = guide["weights"]
+    pages = ", ".join(map(str, guide["evidence"]))
+    note = (f"Cover p. 1. Grading rules on PDF pages {pages} of {guide['pages']}. "
+            "Only module identity and grading rules were extracted from searchable text. "
+            "Check additional exam conditions. Enter semester dates and add the assessment schedule separately.")
+    warnings = [note]
+    if guide["unreadable"]:
+        warnings.append(f"{guide['unreadable']} pages had little or no searchable text. Check images separately.")
+    if not weights:
+        warnings.append("Confirm the exam and participation split before calculating grades.")
+    module = Module(code=guide["code"], moduleId=guide["code"].lower(), name=guide["name"],
+                    addedYear=guide["year"], semesterStart="", semesterEnd="", hasExam=True,
+                    participationFormula=dict(components=[], minimumToPass=thresholds["participationMin"]),
+                    passRequirements=thresholds, dataNote=note,
+                    finalMarkFormula=dict(participationWeight=weights[0], examWeight=weights[1]) if weights else None)
+    return ExtractionResult(module=module, warnings=warnings)
+
+
 def direct_schedule(sources, assessment_only):
     if len(sources) != 1:
         return None

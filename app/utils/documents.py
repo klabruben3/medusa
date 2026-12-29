@@ -156,14 +156,25 @@ def inside(char, bbox):
     return bbox[0] <= x <= bbox[2] and bbox[1] <= y <= bbox[3]
 
 
-def extract_pdf(data, blocks, notes, *, assessment_only=False):
+def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=False):
     if not data.startswith(b"%PDF-"):
         raise DocumentError("The file is not a valid PDF.")
     with pdfplumber.open(io.BytesIO(data), strict_metadata=True) as pdf:
         if getattr(pdf.doc, "encryption", None):
-            raise DocumentError("Password-protected PDFs are not supported.", 422, "encrypted_pdf")
+            if not pdf.doc.is_extractable:
+                raise DocumentError("This PDF restricts text extraction. Request an accessible copy or enter the module details manually.", 422, "extraction_restricted")
+            raise DocumentError("Use an unencrypted PDF authorised for text extraction.", 422, "encrypted_pdf")
         if not pdf.pages:
             raise DocumentError("The PDF contains no pages.", 422, "empty_document")
+        if guide_review and not assessment_only:
+            from .guide_screen import screen_guide
+            guide = screen_guide(data, pdf)
+            if guide:
+                blocks.guide = guide
+                blocks.add(guide["code"] + " " + guide["name"], 1)
+                return
+            if len(pdf.pages) > MAX_PAGES:
+                raise DocumentError("Could not confirm module rules from this long PDF. Upload the cover and grading pages as a searchable PDF of up to 100 pages.", 413, "too_many_pages")
         if len(pdf.pages) > MAX_PAGES:
             raise DocumentError(f"PDFs may contain at most {MAX_PAGES} pages.", 413, "too_many_pages")
         # A dated, searchable test section needs no OCR of question illustrations.
@@ -240,7 +251,7 @@ def read_image(data):
         return image
 
 
-def extract_source(name, data, mime=None, *, assessment_only=False):
+def extract_source(name, data, mime=None, *, assessment_only=False, guide_review=False):
     name = name.replace("\\", "/").split("/")[-1][:180]  # Metadata, never a filesystem path.
     suffix = Path(name).suffix.lower()
     allowed = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -250,7 +261,7 @@ def extract_source(name, data, mime=None, *, assessment_only=False):
     notes, blocks = [], Blocks(name)
     try:
         if suffix == ".pdf":
-            extract_pdf(data, blocks, notes, assessment_only=assessment_only)
+            extract_pdf(data, blocks, notes, assessment_only=assessment_only, guide_review=guide_review)
         elif suffix == ".docx":
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 if sum(item.file_size for item in archive.infolist()) > MAX_TOTAL_BYTES:
@@ -296,5 +307,6 @@ def extract_source(name, data, mime=None, *, assessment_only=False):
         raise DocumentError("Could not read the document. Upload an unencrypted, readable file.") from exc
     if not blocks.items:
         raise DocumentError("No readable text was found in the document.", 422, "empty_document")
-    return {"filename": name, "blocks": blocks.items,
+    return {**({"guide": blocks.guide} if hasattr(blocks, "guide") else {}),
+            "filename": name, "blocks": blocks.items,
             "text": "\n".join(b["content"] for b in blocks.items)}, notes

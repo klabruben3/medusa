@@ -72,6 +72,16 @@ def groq_failure(exc, job_id):
 async def process_documents(files: list[UploadFile], job_id=None, *, assessment_only=False):
     if not files or len(files) > MAX_FILES:
         raise DocumentError(f"Upload between 1 and {MAX_FILES} documents.", 413, "file_count")
+    reader = extract_assessment_source if assessment_only else extract_source
+    if not assessment_only and len(files) == 1 and (files[0].filename or "").lower().endswith(".pdf"):
+        from .ai.provider import verify_processing_review
+        try:
+            verify_processing_review()
+        except DocumentError as exc:
+            if exc.code != "provider_review_required":
+                raise
+            from .utils.document_process import extract_guide_source
+            reader = extract_guide_source
     sources, warnings, total = [], [], 0
     for upload in files:
         content = await upload.read(MAX_FILE_BYTES + 1)
@@ -81,7 +91,10 @@ async def process_documents(files: list[UploadFile], job_id=None, *, assessment_
         if len(content) > MAX_FILE_BYTES or total > MAX_TOTAL_BYTES:
             raise DocumentError("Upload limit: 50 MB per file and 100 MB in total.", 413, "file_too_large")
         started = monotonic()
-        source, notes = await blocking_job(extract_assessment_source if assessment_only else extract_source, upload.filename or "document", content, upload.content_type)
+        source, notes = await blocking_job(reader, upload.filename or "document", content, upload.content_type)
+        if source.get("guide"):
+            from .ai.direct_schedule import guide_draft
+            return guide_draft(source["guide"])
         sources.append(source)
         warnings.extend(notes)
         blocks = source.get("blocks", [])
