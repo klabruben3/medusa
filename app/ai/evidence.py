@@ -119,6 +119,9 @@ async def extract_batch(client, blocks, depth=0):
         if exc.status_code != 413 and code not in {"json_validate_failed", "context_length_exceeded"}:
             raise
         reason = "provider_request_size" if exc.status_code == 413 or code == "context_length_exceeded" else "provider_json_rejected"
+    except DocumentError:
+        # Policy and admission errors also inherit ValueError. Splitting cannot resolve them.
+        raise
     except (ValidationError, ValueError):
         pass
     logger.warning("stage=evidence_retry reason=%s depth=%d blocks=%d", reason, depth, len(blocks))

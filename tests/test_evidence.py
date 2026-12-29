@@ -12,6 +12,14 @@ def response(value, finish="stop"):
 
 
 class EvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_policy_failure_preserves_code_without_splitting(self):
+        failure = DocumentError("Review pending", 503, "provider_review_required")
+        with patch("app.ai.evidence.complete", new=AsyncMock(side_effect=failure)) as call:
+            with self.assertRaises(DocumentError) as caught:
+                await extract_batch(None, [{"id": "one"}, {"id": "two"}])
+            self.assertIs(caught.exception, failure)
+            call.assert_awaited_once()
+
     def test_section_boundaries_cover_all_source_characters(self):
         text = "\n".join(f"Assessment {i}: 40 marks. Toets. 文本" for i in range(200))
         result = sections([{"filename": "plan.txt", "text": text}])
