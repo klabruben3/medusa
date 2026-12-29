@@ -56,3 +56,25 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
             "app.main.create_assessments",new=AsyncMock(side_effect=DocumentError("blocked",503,"provider_review_required"))):
             result=await process_documents([file],assessment_only=True)
             self.assertEqual(result.assessments[0].date,"2026-03-06")
+
+
+    def test_edition_and_thresholds_without_invented_dates(self):
+        cover = ("STAT 210 PEC INTRODUCTION TO STATISTICS Faculty of Science 2025 edition. "
+                 "final module mark of at least 50% Participation mark: A minimum of 40% "
+                 "to obtain admission Examination sub-minimum: 35%")
+        result = direct_schedule([{"text":cover}], False).module
+        self.assertEqual((result.code, result.addedYear, result.semesterEnd), ("STAT210", 2025, ""))
+        self.assertEqual(result.passRequirements.examMin, 35)
+        self.assertIsNone(direct_schedule([{"text":cover + " 2024 edition"}], False))
+
+    def test_section_and_units(self):
+        paper = "STAT 210 SEMESTER TEST - Session 2 2025/04/16 Page 1 of 3 Section 2 (Python)"
+        row = direct_schedule([{"text":paper}], True).assessments[0]
+        self.assertEqual((row.date, row.maxScore, row.weight), ("2025-04-16", -1, -1))
+        for s in [paper + " MATH305", paper.replace("04/16", "02/30")]:
+            self.assertIsNone(direct_schedule([{"text":s}], True))
+        plan = "STAT210 March SU1-SU3 TEST 1 April SU4-SU6 TEST 2"
+        rows = direct_schedule([{"text":plan}], True).assessments
+        self.assertEqual(len(rows), 2)
+        self.assertIsNone(rows[0].date)
+        self.assertIsNone(direct_schedule([{"text":plan + " May SU5-SU8 TEST 1"}], True))

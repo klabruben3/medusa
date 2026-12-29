@@ -153,6 +153,9 @@ def direct_schedule(sources, assessment_only):
         return None
     blocks = sources[0].get("blocks", [])
     try:
+        course = course_document(sources[0].get("text", ""), assessment_only)
+        if course:
+            return course
         rows = [[" ".join(c.split()) for c in row] for block in blocks
                 if block.get("type") == "table" for row in json.loads(block["content"])["rows"]]
         if not rows or len(rows) > 400:
@@ -174,4 +177,57 @@ def direct_schedule(sources, assessment_only):
                 NOTICE, "Confirm missing marks and weights. Only recognized scheduled activities are listed."])
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
+    return None
+
+def course_document(text, assessment_only):
+    """Recognize edition covers, dated papers and month/unit plan rows."""
+    clean = " ".join(text.split())
+    codes = {a + b for a, b in re.findall(r"\b([A-Z]{4})\s?(\d{3})\b", clean)}
+    if len(codes) != 1:
+        return None
+    code = codes.pop()
+    if not assessment_only:
+        cover = re.search(r"\b[A-Z]{4}\s?\d{3}\s+[A-Z]{3}\s+([A-Z][A-Z &,-]{4,110}?)\s+Faculty of\b", clean[:600])
+        edition = set(re.findall(r"\b(20\d\d) edition\b", clean, re.I))
+        def minimum(pattern):
+            values = set(re.findall(pattern, clean, re.I))
+            return int(values.pop()) if len(values) == 1 else None
+        final = minimum(r"final module mark of at least (\d{1,2})%")
+        pm = minimum(r"Participation mark: A minimum of (\d{1,2})% to obtain admission")
+        exam = minimum(r"Examination sub-minimum: (\d{1,2})%")
+        if not cover or len(edition) != 1 or None in (pm, exam, final):
+            return None
+        note = "Check the edition year and enter teaching dates from the plan. Confirm assessment weights and the final mark split before calculating grades."
+        module = Module(code=code, moduleId=code.lower(), name=cover[1].title(),
+                        addedYear=int(edition.pop()), semesterStart="", semesterEnd="",
+                        hasExam=True, participationFormula=dict(components=[], minimumToPass=pm),
+                        passRequirements=dict(participationMin=pm, examMin=exam, finalMin=final),
+                        dataNote=note)
+        return ExtractionResult(module=module, warnings=[NOTICE, note])
+
+    items = []
+    papers = set(re.findall(r"\b(SEMESTER TEST)\s*[-–]\s*Session (\d+) (20\d\d/\d\d/\d\d)", clean, re.I))
+    if len(papers) == 1:
+        _, session, day = papers.pop()
+        section = re.search(r"\bSection (\d+) \(([A-Za-z ]{1,40})\)", clean[:300])
+        if not section:
+            return None
+        items.append(AssessmentComponent(id="proposal-0", type="semester-test",
+            name=f"Semester test (session {session}, section {section[1]})",
+            date=date.fromisoformat(day.replace("/", "-")).isoformat(),
+            studyUnits=section[2], weight=-1, maxScore=-1))
+    elif not papers:
+        # Month-only entries are not exact dates. Preserve their labels for review.
+        for month, first, last, number in re.findall(
+                r"\b(January|February|March|April|May|June|July|August|September|October|November|December)"
+                r"[\s|]+SU\s*(\d{1,2})\s*[-–]\s*SU\s*(\d{1,2})[\s|]+TEST\s*(\d{1,2})\b", clean, re.I):
+            name = f"Test {number}"
+            if int(first) > int(last) or any(a.name.startswith(name + " (") for a in items):
+                return None
+            items.append(AssessmentComponent(id=f"proposal-{len(items)}", type="class-test",
+                name=name, studyUnits=f"SU{first}–SU{last}", weight=-1, maxScore=-1))
+            items[-1].name = f"{name} ({month.title()})"
+    if items:
+        return AssessmentDraft(code=code, assessments=items, conflicts=[], warnings=[
+            NOTICE, "Verify the academic year, assessment section, maximum marks and weights. Month labels do not set deadlines."])
     return None
