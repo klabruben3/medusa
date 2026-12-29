@@ -206,6 +206,7 @@ def course_document(text, assessment_only):
         return ExtractionResult(module=module, warnings=[NOTICE, note])
 
     items = []
+    evidence = []
     papers = set(re.findall(r"\b(SEMESTER TEST)\s*[-–]\s*Session (\d+) (20\d\d/\d\d/\d\d)", clean, re.I))
     if len(papers) == 1:
         _, session, day = papers.pop()
@@ -218,9 +219,17 @@ def course_document(text, assessment_only):
             studyUnits=section[2], weight=-1, maxScore=-1))
     elif not papers:
         # Month-only entries are not exact dates. Preserve their labels for review.
+        for line in text.splitlines():
+            if (len(line) < 90 and re.search(r"\btest", line, re.I)
+                    and re.search(r"\b(?:SU|5U)", line, re.I)):
+                evidence.append("Check the source row — " + " ".join(line.split()))
+        # Restrict look-alike corrections to the numeric part of a study unit.
+        def unit_number(value):
+            return value.upper().translate(str.maketrans("ILOSBG", "110586"))
         for month, first, last, number in re.findall(
                 r"\b(January|February|March|April|May|June|July|August|September|October|November|December)"
-                r"[\s|]+SU\s*(\d{1,2})\s*[-–]\s*SU\s*(\d{1,2})[\s|]+TEST\s*(\d{1,2})\b", clean, re.I):
+                r"[\s|]+[S5]U\s*([\dILOSBG]{1,2})\s*[-–—−]\s*[S5]U\s*([\dILOSBG]{1,2})[\s|]+TEST\s*(\d{1,2})\b", clean, re.I):
+            first, last = unit_number(first), unit_number(last)
             name = f"Test {number}"
             if int(first) > int(last) or any(a.name.startswith(name + " (") for a in items):
                 return None
@@ -229,5 +238,5 @@ def course_document(text, assessment_only):
             items[-1].name = f"{name} ({month.title()})"
     if items:
         return AssessmentDraft(code=code, assessments=items, conflicts=[], warnings=[
-            NOTICE, "Verify the academic year, assessment section, maximum marks and weights. Month labels do not set deadlines."])
+            NOTICE, "Verify the academic year, assessment section, maximum marks and weights. Month labels do not set deadlines.", *evidence[:12]])
     return None

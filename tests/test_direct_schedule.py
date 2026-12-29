@@ -78,3 +78,9 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 2)
         self.assertIsNone(rows[0].date)
         self.assertIsNone(direct_schedule([{"text":plan + " May SU5-SU8 TEST 1"}], True))
+
+    def test_grid_numeric_ocr_confusion_keeps_source_for_review(self):
+        source = "STAT210\nMarch SU1-SU3 TEST 1\nApril SU4—SUG TEST 2\nMay SU7-SUB TEST 3"
+        draft = direct_schedule([{"text":source}], True)
+        self.assertEqual([x.studyUnits for x in draft.assessments], ["SU1–SU3", "SU4–SU6", "SU7–SU8"])
+        self.assertTrue(any("SU4—SUG" in note for note in draft.warnings))
