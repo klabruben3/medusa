@@ -1,6 +1,6 @@
 """Choose PDF pages in the isolated worker. No remote calls or filename inference."""
 import re
-from .documents import DocumentError, MAX_TEXT
+from .documents import DocumentError, MAX_PAGES, MAX_TEXT
 
 SCHEDULE = re.compile(r"\b(?:assessment plan|semester planning|semesterbeplanning|(?:planning|work|time|test|practical) ?schedule|timetable|due date|deadline)\b", re.I)
 PAPER = re.compile(r"\b(?:type of assessment|modulekode|module code|(?:class |semester |tutorial )?test\s*\d+|examination opportunity|exam opportunity)\b", re.I)
@@ -12,6 +12,9 @@ def select_pages(pdf, data, blocks, notes):
     if len(pdf.pages) > 300:
         raise DocumentError("Use a shorter PDF containing the cover, grading and schedule pages.", 413, "too_many_pages")
     first = pdf.pages[0].extract_text() or ""
+    if len(pdf.pages) > MAX_PAGES and not SCHEDULE.search(first[:700]):
+        raise DocumentError("This long PDF needs a recognizable guide or schedule. Upload the relevant pages separately.",
+                            413, "too_many_pages")
     if PAPER.search(first[:1600]) and not SCHEDULE.search(first[:1600]) and (
         re.search(r"(?i)type of assessment|duration|tydsduur|total marks|maximum marks|examiner", first[:1600])
         and re.search(r"\b[A-Z]{3,6} ?\d{3}\b", first[:1600])

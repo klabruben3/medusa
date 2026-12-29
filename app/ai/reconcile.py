@@ -3,7 +3,7 @@ import re
 from datetime import date
 from .direct_schedule import direct_schedule, guide_draft, iso
 from .generate_module import AssessmentDraft
-from ..types.schema import AssessmentComponent, ExtractionResult
+from ..types.schema import AssessmentComponent, ExtractionResult, Module
 from ..utils.documents import DocumentError
 
 CODE = r"\b([A-Z]{4})\s?(\d{3})\b"
@@ -44,13 +44,19 @@ def paper(text):
     when = unique([full_date(m) for m in re.finditer(DATE, header[:1350])], "paper dates")
     if not when:
         return None
-    marks = unique([int(v) for v in re.findall(r"\b(?:max(?:imum)?(?: marks)?|maks|total marks)\s*[:.]\s*([1-9]\d{0,3})\b",header[:1200],re.I)], "maximum marks")
+    marks = unique([int(v) for v in re.findall(r"\b(?:max(?:imum)?(?: marks)?|maks|marks|total marks)\s*[:.]\s*([1-9]\d{0,3})\b",header[:1200],re.I)], "maximum marks")
+    periods = set()
+    for length, unit in re.findall(r"\b(?:duration|tydsduur|duur)\s*:\s*(\d{1,3})\s*(hours?|uur|h|minutes?|min|mins)\b",header[:1250],re.I):
+        minutes = int(length) * (60 if unit.lower() in ("hour","hours","uur","h") else 1)
+        if 0 < minutes <= 1440:
+            periods.add(minutes)
+    duration = unique(periods, "durations")
     clock = unique([f"{int(h):02}:{minute}" for h,minute in re.findall(
         r"\b(?:time|tyd)\s*:\s*([01]?\d|2[0-3])[:h]([0-5]\d)",header[:1300],re.I)],"start times")
     kind = {"Exam":"exam","Assignment":"assignment","Quiz":"online-test","Semester":"semester-test"}.get(name.split()[0],"class-test")
     return AssessmentDraft(code=code, conflicts=[], warnings=["Paper date only. Confirm this is the intended sitting."],
         assessments=[AssessmentComponent(id="proposal-0",name=name,type=kind,date=when,time=clock,
-                                         weight=-1,maxScore=marks or -1)])
+                                         duration=f"{duration} min" if duration else None,weight=-1,maxScore=marks or -1)])
 
 
 def schedule(source):
@@ -91,16 +97,16 @@ def schedule(source):
                     start=iso(year,start[1],start[2]) if start else None)
         previous = None
         for line in text.splitlines():
-            if len(re.findall(r"\d{1,2}-[A-Za-z]{3}\b",line)) > 1:
+            if len(re.findall(r"\d{1,2}-(?:[A-Za-z]{3}|[Ss]ept)\b",line)) > 1:
                 previous = None
                 continue
-            day=re.search(r"(?<!\d)(\d{1,2})-([A-Za-z]{3})\b",line)
+            day=re.search(r"(?<!\d)(\d{1,2})-([A-Za-z]{3}|[Ss]ept)\b",line)
             clock=re.match(r"^([01]?\d|2[0-3]):([0-5]\d)[-–]",line.strip())
             current = iso(year,day[1],day[2]) if day else previous if clock else None
             previous = current if day else None
             test=re.search(r"\b(?:class )?test +(\d+)\b",line,re.I)
             if current and test:
-                units=re.search(r"(?:LE_SU|SUs?|:)\s*([\d., &–-]+)",line[test.end():])
+                units=re.search(r"(?:LE[_/]SU|SUs?|:)\s*([\d., &–-]+)",line[test.end():])
                 add("Class Test "+test[1],"class-test",current,number,
                     units[1].strip() if units else None,
                     f"{int(clock[1]):02}:{clock[2]}" if clock else None)
@@ -109,6 +115,58 @@ def schedule(source):
                 warnings=["Check dates, missing marks, and units. " + ", ".join(evidence[:25])])
     return None
 
+
+
+def weighted_plan(source):
+    """Only accept a complete, directly weighted assessment formula with explicit pass rules."""
+    text = " ".join(" ".join(t for _, t in source.get("pages", [])).split())
+    parts = re.split(r"module mark calculation\s*:", text, flags=re.I)
+    if len(parts) != 2:
+        return None
+    body, formula = parts
+    limits = re.search(
+        r"minimum of (\d{1,3})% of all (?:the )?assessments and achieve a final module mark "
+        r"of at least (\d{1,3})% to pass ([A-Z]{4})\s?(\d{3})\b", formula, re.I)
+    term = re.search(r"\bsemester,? (\d{1,2}) ([A-Za-z]+)(?: (20\d\d))? [-–] (\d{1,2}) ([A-Za-z]+) (20\d\d)", body, re.I)
+    if not limits or not term:
+        return None
+    code = limits[3].upper() + limits[4]
+    unique([code] + [a+b for a,b in re.findall(CODE, body[:160])], "plan codes")
+    year = int(unique([term[3], term[6]] + re.findall(r"\b20\d\d\b",body[:180]), "plan years"))
+    start, end = iso(year,term[1],term[2]), iso(year,term[4],term[5])
+    rule = formula[:limits.start()]
+    weights = re.findall(r"Assessment (\d+) \((\d{1,3})%[ -]*\)", rule, re.I)
+    if not weights or sum(int(w) for _, w in weights) != 100 or re.search(r"\bexam\w*", rule, re.I):
+        return None
+    rows = re.split(r"\bAssessment (\d+)\s*:", body, flags=re.I)
+    if rows[1::2] != [n for n,_ in weights] or len(set(rows[1::2])) != len(weights):
+        reject("Assessment headings and formula disagree.")
+    items = []
+    for (number, weight), row in zip(weights, rows[2::2]):
+        unique([int(weight)] + [int(w) for w in re.findall(r"\[\s*(\d+)\s*%\s*\]", row)], "weights")
+        def field(label):
+            dates = []
+            for d, m, y in re.findall(label + r"\s*:\s*(\d{1,2}) ([A-Za-z]{3,9})(?: (20\d\d))?", row, re.I):
+                if y and int(y) != year:
+                    reject("The assessment and semester years differ.")
+                dates.append(iso(year,d,m))
+            return unique(dates, label)
+        available, due = field("available"), field("deadline")
+        if available and due and available > due:
+            reject("Availability starts after the deadline.")
+        items.append(AssessmentComponent(id="plan-"+number, name="Assessment "+number,
+            type="assignment", date=due, dateAvailable=available, weight=int(weight), maxScore=-1))
+    completion, final = int(limits[1]), int(limits[2])
+    if max(completion,final) > 100:
+        reject("Invalid pass requirements.")
+    module = Module(moduleId=code.lower(), code=code, name=code, addedYear=year,
+        semesterStart=start, semesterEnd=end, hasExam=False, assessments=items,
+        passRequirements=dict(finalMin=final, minimumCompletionPercent=completion),
+        participationFormula=dict(minimumToPass=final,components=[
+            dict(componentId=a.id,weight=a.weight) for a in items]))
+    return ExtractionResult(module=module, warnings=[
+        "The module code is a title placeholder. Confirm the title, assessment types, dates, and marks. "
+        "The supplied 100% assessment formula lists no separate exam."])
 
 
 def supplemental(source):
@@ -152,7 +210,7 @@ def reconcile(sources, assessment_only):
     for index, source in enumerate(sources,1):
         prefix=f"Document {index}"
         try:
-            result = guide_draft(source["guide"]) if "guide" in source else None
+            result = guide_draft(source["guide"]) if "guide" in source else weighted_plan(source)
             if not result and not assessment_only:
                 result = direct_schedule([source],False)
             if not result:

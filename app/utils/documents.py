@@ -186,6 +186,8 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
             header = " ".join((pdf.pages[0].extract_text() or "").split())[:350]
             if re.search(r"SEMESTER TEST\s*[-–]\s*Session \d+ 20\d\d/\d\d/\d\d", header, re.I) and re.search(r"Section \d+ \([A-Za-z ]+\)", header):
                 for number, page in enumerate(pdf.pages, 1):
+                    if selected is not None and number not in selected:
+                        continue
                     native = page.extract_text() or ""
                     for line in native.splitlines():
                         blocks.add(line, number)
@@ -200,7 +202,19 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
                     blocks.pages = []
                 blocks.pages.append((number, native))
             if sum(c.isalnum() for c in native) < 3:
-                blocks.ocr_text(ocr(render(page)), number)
+                with render(page) as raster:
+                    if guide_review and raster.convert("L").getextrema() == (255, 255):
+                        notes.append(f"Skipped blank page {number}.")
+                        continue
+                    try:
+                        blocks.ocr_text(ocr(raster), number)
+                    except DocumentError as exc:
+                        if (not guide_review or exc.code not in ("ocr_unavailable", "ocr_failed")
+                                or not any(len(t.strip()) >= 80 for _, t in blocks.pages)):
+                            raise
+                        notes.append(f"Page {number} could not be read. Review the original before saving. "
+                                     "The draft covers readable pages only.")
+                        continue
                 notes.append(f"{blocks.source}, page {number}: OCR was used; verify tables, dates and marks.")
                 continue
             tables = page.find_tables()
@@ -246,7 +260,13 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
                 seen.add(bbox)
                 if sum(inside(c, bbox) for c in page.chars) > 30 and width * height > page.width * page.height * .8:
                     continue  # Scanned background already covered by a native text layer.
-                text = ocr(render(page, bbox))
+                try:
+                    text = ocr(render(page, bbox))
+                except DocumentError as exc:
+                    if not guide_review or exc.code not in ("ocr_unavailable", "ocr_failed") or len(native.strip()) < 40:
+                        raise
+                    notes.append(f"Page {number} has unread images. Only searchable text was used. Check the original.")
+                    break
                 regions.append((bbox[1], bbox[0], text, None, "ocr", bbox))
                 notes.append(f"{blocks.source}, page {number}: image-region OCR was used; verify its content.")
             for _, _, text, kind, origin, bbox in sorted(regions, key=lambda r: (r[0], r[1])):
