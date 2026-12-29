@@ -1,0 +1,263 @@
+"""Local evidence reconciliation. Never save, substitute a filename, or guess a year."""
+import re
+from datetime import date
+from .direct_schedule import direct_schedule, guide_draft, iso
+from .generate_module import AssessmentDraft
+from ..types.schema import AssessmentComponent, ExtractionResult
+from ..utils.documents import DocumentError
+
+CODE = r"\b([A-Z]{4})\s?(\d{3})\b"
+DATE = r"(?<!\d)(?:(20\d\d)[/-](\d\d)[/-](\d\d)|(\d{1,2})[./-](\d{1,2})[./-](20\d\d)|(\d{1,2}) +([A-Za-z]{3,9}) +(20\d\d))\b"
+
+
+def reject(reason):
+    raise DocumentError(reason, 422, "document_conflict")
+
+
+def unique(values, field):
+    options = {v for v in values if v not in (None, "", -1)}
+    if len(options) > 1:
+        reject(f"Conflicting {field}. Check the source documents or upload one version at a time.")
+    return next(iter(options), None)
+
+
+def full_date(m):
+    y, mo, d, d2, mo2, y2, d3, mo3, y3 = m.groups()
+    if y3:
+        return iso(int(y3), d3, mo3)
+    return date(int(y or y2), int(mo or mo2), int(d or d2)).isoformat()
+
+
+def paper(text):
+    header = " ".join(text.split())
+    if re.search(r"\b(memo(?:randum)?|solutions?|practice|mock)\b", header[:550], re.I):
+        return None
+    code = unique([a+b for a,b in re.findall(CODE, header)], "paper module codes")
+    tests = re.findall(r"\b((?:class |semester |tutorial )?test|quiz|assignment)\s*(\d{1,2})\b", header[:950], re.I)
+    name = unique([kind.title()+" "+n for kind,n in tests], "paper names")
+    if not name and re.search(r"\b(?:examination|exam)\b", header[:700], re.I):
+        opp = re.search(r"\b(1st|2nd|first|second) (?:exam(?:ination)? )?opportunity\b",header,re.I)
+        if opp:
+            name = "Exam " + ("1" if opp[1].lower() in ("1st","first") else "2")
+    if not code or not name:
+        return None
+    when = unique([full_date(m) for m in re.finditer(DATE, header[:1350])], "paper dates")
+    if not when:
+        return None
+    marks = unique([int(v) for v in re.findall(r"\b(?:max(?:imum)?(?: marks)?|maks|total marks)\s*[:.]\s*([1-9]\d{0,3})\b",header[:1200],re.I)], "maximum marks")
+    clock = unique([f"{int(h):02}:{minute}" for h,minute in re.findall(
+        r"\b(?:time|tyd)\s*:\s*([01]?\d|2[0-3])[:h]([0-5]\d)",header[:1300],re.I)],"start times")
+    kind = {"Exam":"exam","Assignment":"assignment","Quiz":"online-test","Semester":"semester-test"}.get(name.split()[0],"class-test")
+    return AssessmentDraft(code=code, conflicts=[], warnings=["Paper date only. Confirm this is the intended sitting."],
+        assessments=[AssessmentComponent(id="proposal-0",name=name,type=kind,date=when,time=clock,
+                                         weight=-1,maxScore=marks or -1)])
+
+
+def schedule(source):
+    pages = source.get("pages", [])
+    if not pages:
+        return None
+    head = pages[0][1][:260]
+    match = re.search(CODE, head)
+    year = unique(re.findall(r"\b20\d\d\b",head), "schedule years")
+    if match and (match.start()>90 or re.search(r"(?i)prerequisit",head[:match.start()])):
+        return None
+    if not match or not year:
+        return None
+    code = match[1]+match[2]
+    year = int(year)
+    items, evidence = [], []
+    def add(name, kind, when, number, units=None, clock=None, weight=-1, start=None):
+        if start and when < start:
+            reject("Availability starts after the deadline.")
+        items.append(AssessmentComponent(id=f"proposal-{len(items)}",name=name,type=kind,date=when,
+                     dateAvailable=start,studyUnits=units,time=clock,maxScore=-1,weight=weight))
+        evidence.append(f"{name} p. {number}")
+    for number, text in pages:
+        if re.search(r"(?i)assessment.{0,18}plan",head):
+            for m in re.finditer(r"(?is)\bAssessment\s+(\d{1,2})\s*:(.*?)(?=\bAssessment\s+\d{1,2}\s*:|\Z)",text):
+                tail=m[2]
+                day=r"\s*:?\s*(\d{1,2}) +([A-Za-z]{3,9})(?: +(20\d\d))?(?:\s*@\s*([0-2]?\d):([0-5]\d))?"
+                end=re.search("deadline"+day,tail,re.I)
+                if not end:
+                    continue
+                start=re.search("available"+day,tail,re.I)
+                if any(v and v[3] and int(v[3])!=year for v in (start,end)):
+                    reject("Deadline year does not match the plan.")
+                weight=unique([int(n) for n in re.findall(r"\[(\d{1,2}|100)%\]",tail)],"assessment weights")
+                clock=f"{int(end[4]):02}:{end[5]}" if end[4] and int(end[4])<24 else None
+                add("Assessment "+m[1],"assignment",iso(year,end[1],end[2]),number,
+                    clock=clock,weight=weight if weight is not None else -1,
+                    start=iso(year,start[1],start[2]) if start else None)
+        previous = None
+        for line in text.splitlines():
+            if len(re.findall(r"\d{1,2}-[A-Za-z]{3}\b",line)) > 1:
+                previous = None
+                continue
+            day=re.search(r"(?<!\d)(\d{1,2})-([A-Za-z]{3})\b",line)
+            clock=re.match(r"^([01]?\d|2[0-3]):([0-5]\d)[-–]",line.strip())
+            current = iso(year,day[1],day[2]) if day else previous if clock else None
+            previous = current if day else None
+            test=re.search(r"\b(?:class )?test +(\d+)\b",line,re.I)
+            if current and test:
+                units=re.search(r"(?:LE_SU|SUs?|:)\s*([\d., &–-]+)",line[test.end():])
+                add("Class Test "+test[1],"class-test",current,number,
+                    units[1].strip() if units else None,
+                    f"{int(clock[1]):02}:{clock[2]}" if clock else None)
+    if items:
+        return AssessmentDraft(code=code,assessments=items,conflicts=[],
+                warnings=["Check dates, missing marks, and units. " + ", ".join(evidence[:25])])
+    return None
+
+
+
+def supplemental(source):
+    """Only attach labelled values to a separately identified module."""
+    pages = source.get("pages", [])
+    if not pages:
+        return None
+    header = pages[0][1][:180]
+    ident = re.search(CODE,header)
+    year = unique(re.findall(r"\b20\d\d\b",header), "information sheet years")
+    if not ident or not year or not re.search(r"general information|module information|module details|semester dates",header,re.I):
+        return None
+    text = "\n".join(t for _,t in pages)
+    additions = {}
+    for key,label in (("semesterStart","semester start"),("semesterEnd","semester end"),
+                      ("lecturer","lecturer"),("office","office"),("email","e-?mail")):
+        found = re.findall(r"(?im)^\s*(?:"+label+r")\s*:\s*([^\n]{1,90})$",text)
+        value = unique([v.strip() for v in found],label)
+        if value:
+            if key.startswith("semester"):
+                parsed=re.fullmatch(DATE,value)
+                if not parsed:
+                    continue
+                value=full_date(parsed)
+                if not value.startswith(year):
+                    reject("Semester and module years differ.")
+            if key=="email" and not re.fullmatch(r"\S+@\S+\.\S+",value):
+                continue
+            additions[key]=value
+    conditions = []
+    for number, page in pages:
+        for rule in re.findall(r"(?i)(?:students (?:are required to|must) complete|each test will be completed|a further prerequisite)[^.]{1,230}\.", " ".join(page.split())):
+            conditions.append(f"p. {number} · {rule}")
+    if additions or conditions:
+        return ident[1]+ident[2], int(year), additions, conditions[:4]
+    return None
+
+def reconcile(sources, assessment_only):
+    modules, rows, codes, years, notes = [], {}, [], [], []
+    extra = []
+    for index, source in enumerate(sources,1):
+        prefix=f"Document {index}"
+        try:
+            result = guide_draft(source["guide"]) if "guide" in source else None
+            if not result and not assessment_only:
+                result = direct_schedule([source],False)
+            if not result:
+                result = direct_schedule([source],True)
+            if not result and source.get("paper"):
+                result = paper(source["paper"])
+            if not result:
+                result = schedule(source)
+            if not result and len(sources)>1 and not assessment_only:
+                details = supplemental(source)
+                if details:
+                    code, year, changes, conditions = details
+                    codes.append(code)
+                    years.append(year)
+                    extra.append(changes)
+                    notes.append(prefix + " · Review supplementary requirements and contact details.")
+                    notes.extend(prefix + " · " + condition for condition in conditions)
+                    continue
+        except DocumentError:
+            raise
+        except (ValueError, TypeError, IndexError):
+            reject(f"{prefix} has ambiguous dates or invalid fields. Check the original.")
+        if not result:
+            if len(sources)==1:
+                return None
+            reject(f"{prefix} could not be matched. Upload it separately to avoid mixing courses.")
+        notes.extend(f"{prefix} · {n}" for n in result.warnings)
+        if isinstance(result,ExtractionResult):
+            mod=result.module
+            modules.append(mod)
+            years.append(mod.addedYear)
+            codes.append(mod.code)
+            entries=mod.assessments
+        else:
+            entries=result.assessments
+            codes.append(result.code)
+        if len(sources)>1 and not codes[-1]:
+            reject(f"{prefix} has no confirmed module code.")
+        if len(sources)>1 and not isinstance(result, ExtractionResult) and not any(
+                a.date or a.dateAvailable or a.dateEnd for a in entries):
+            reject(f"{prefix} has no confirmed academic year.")
+        for entry in entries:
+            for d in (entry.date,entry.dateAvailable,entry.dateEnd):
+                if d:
+                    years.append(int(d[:4]))
+            key=re.sub(r"[^a-z0-9]","",entry.name.lower())
+            if key in rows:
+                old=rows[key]
+                if old.type!=entry.type:
+                    reject("The same assessment has different types.")
+                for field in ("date","dateEnd","dateAvailable","time","weight","maxScore","studyUnits","duration","location"):
+                    value=unique([getattr(old,field),getattr(entry,field)],entry.name+" "+field)
+                    if value is not None:
+                        setattr(old,field,value)
+                if (old.date and old.dateEnd and old.date>old.dateEnd or
+                    old.dateAvailable and (old.date or old.dateEnd) and old.dateAvailable>(old.date or old.dateEnd)):
+                    reject("The combined assessment dates are reversed.")
+            else:
+                rows[key]=entry.model_copy(deep=True)
+    code=unique(codes,"module codes")
+    if len(sources)>1:
+        unique(years,"academic years")
+    entries=list(rows.values())
+    if assessment_only:
+        if not entries:
+            reject("No scheduled assessments were found. Add the assessment timetable.")
+        for i,item in enumerate(entries):
+            item.id=f"proposal-{i}"
+        return AssessmentDraft(code=code or "",assessments=entries,conflicts=[],warnings=notes)
+    if not modules:
+        if entries:
+            raise DocumentError("Found assessment dates but no module guide. Add the guide or import into an existing module.",
+                                422, "guide_needed")
+        return None
+    base=modules[0]
+    for other in modules[1:]:
+        if base.name.casefold()!=other.name.casefold():
+            reject("The module titles differ.")
+        for field in ("semesterStart","semesterEnd","lecturer","email","office","consultationHours","examDate","examDateEnd"):
+            value=unique([getattr(base,field),getattr(other,field)],field)
+            if value is not None:
+                setattr(base,field,value)
+        for field in ("passRequirements","finalMarkFormula","participationFormula","hasExam"):
+            a,b=getattr(base,field),getattr(other,field)
+            if a is not None and b is not None and a!=b:
+                reject("The supplied grading rules differ.")
+            if a is None:
+                setattr(base,field,b)
+    # Keep existing component IDs intact when unrelated papers arrive first.
+    order = {re.sub(r"[^a-z0-9]","",a.name.lower()):a.id for a in base.assessments}
+    entries = [rows[k] for k in order] + [a for k,a in rows.items() if k not in order]
+    for item,original in zip(entries,base.assessments):
+        item.id=original.id
+    if len({a.id for a in entries})!=len(entries):
+        reserved={a.id for a in base.assessments}
+        for i,item in enumerate(entries[len(base.assessments):]):
+            item.id=f"schedule-{i}"
+            if item.id in reserved:
+                reject("Duplicate assessment identifiers.")
+    for changes in extra:
+        for field,value in changes.items():
+            setattr(base,field,unique([getattr(base,field),value],field))
+    if base.semesterStart and base.semesterEnd and base.semesterStart>=base.semesterEnd:
+        reject("The semester dates are reversed.")
+    base.assessments=entries
+    if any(a.maxScore<0 or a.weight<0 for a in entries):
+        notes.append("Enter missing marks and weights before saving. No participation formula was inferred from dates.")
+    return ExtractionResult(module=base,warnings=notes)

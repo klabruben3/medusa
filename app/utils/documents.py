@@ -166,6 +166,7 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
             raise DocumentError("Use an unencrypted PDF authorised for text extraction.", 422, "encrypted_pdf")
         if not pdf.pages:
             raise DocumentError("The PDF contains no pages.", 422, "empty_document")
+        selected = None
         if guide_review and not assessment_only:
             from .guide_screen import screen_guide
             guide = screen_guide(data, pdf)
@@ -173,9 +174,12 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
                 blocks.guide = guide
                 blocks.add(guide["code"] + " " + guide["name"], 1)
                 return
-            if len(pdf.pages) > MAX_PAGES:
-                raise DocumentError("Could not confirm module rules from this long PDF. Upload the cover and grading pages as a searchable PDF of up to 100 pages.", 413, "too_many_pages")
-        if len(pdf.pages) > MAX_PAGES:
+        if guide_review:
+            from .page_router import select_pages
+            selected = select_pages(pdf, data, blocks, notes)
+            if selected == set():
+                return
+        if selected is None and len(pdf.pages) > MAX_PAGES:
             raise DocumentError(f"PDFs may contain at most {MAX_PAGES} pages.", 413, "too_many_pages")
         # A dated, searchable test section needs no OCR of question illustrations.
         if assessment_only:
@@ -188,7 +192,13 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
                 notes.append("Test section read from searchable text only. Check images and other sections separately.")
                 return
         for number, page in enumerate(pdf.pages, 1):
+            if selected is not None and number not in selected:
+                continue
             native = page.extract_text() or ""
+            if guide_review:
+                if not hasattr(blocks, "pages"):
+                    blocks.pages = []
+                blocks.pages.append((number, native))
             if sum(c.isalnum() for c in native) < 3:
                 blocks.ocr_text(ocr(render(page)), number)
                 notes.append(f"{blocks.source}, page {number}: OCR was used; verify tables, dates and marks.")
@@ -222,7 +232,12 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
                 previous_bottom = line["bottom"]
             flush()
             seen = set()
-            for img in page.images:
+            # A searchable page with body text rarely needs OCR of logos and diagrams.
+            skip_images = guide_review and len(native.strip()) > 300 and not re.search(
+                r"(?i)assessment|schedule|timetable|deadline", native)
+            if skip_images and page.images:
+                notes.append(f"Page {number} used searchable text. Verify embedded figures separately.")
+            for img in ([] if skip_images else page.images):
                 bbox = (max(page.bbox[0], img["x0"]), max(page.bbox[1], img["top"]),
                         min(page.bbox[2], img["x1"]), min(page.bbox[3], img["bottom"]))
                 width, height = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -307,6 +322,8 @@ def extract_source(name, data, mime=None, *, assessment_only=False, guide_review
         raise DocumentError("Could not read the document. Upload an unencrypted, readable file.") from exc
     if not blocks.items:
         raise DocumentError("No readable text was found in the document.", 422, "empty_document")
-    return {**({"guide": blocks.guide} if hasattr(blocks, "guide") else {}),
+    return {**({"pages": blocks.pages} if hasattr(blocks, "pages") else {}),
+            **({"paper": blocks.paper} if hasattr(blocks, "paper") else {}),
+            **({"guide": blocks.guide} if hasattr(blocks, "guide") else {}),
             "filename": name, "blocks": blocks.items,
             "text": "\n".join(b["content"] for b in blocks.items)}, notes

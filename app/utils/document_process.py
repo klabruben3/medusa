@@ -107,5 +107,9 @@ def extract_guide_source(name, data, mime=None):
     return _run_parser(name, data, mime, worker=partial(_parse_document, guide_review=True))
 
 
+def extract_local_assessments(name, data, mime=None):
+    return _run_parser(name, data, mime, worker=partial(_parse_document, assessment_only=True, guide_review=True))
+
+
 def extract_assessment_source(name, data, mime=None):
     return _run_parser(name, data, mime, worker=partial(_parse_document, assessment_only=True))
