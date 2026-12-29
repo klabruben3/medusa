@@ -1,4 +1,5 @@
 """Bound native PDF/OCR work and clean its private per-document scratch space."""
+from functools import partial
 import multiprocessing
 import os
 import signal
@@ -11,9 +12,10 @@ from .documents import DocumentError
 DOCUMENT_PARSE_TIMEOUT = 120
 
 
-def _parse_document(connection, name, data, mime, scratch):
+def _parse_document(connection, name, data, mime, scratch, *, assessment_only=False):
     # The parent owns this private directory and removes it even after a crash.
     # pytesseract and its subprocess inherit it for temporary OCR images.
+    os.environ["OMP_THREAD_LIMIT"] = "1"
     tempfile.tempdir = scratch
     for variable in ('TMPDIR', 'TEMP', 'TMP'):
         os.environ[variable] = scratch
@@ -21,7 +23,7 @@ def _parse_document(connection, name, data, mime, scratch):
         os.setsid()
     from .documents import extract_source
     try:
-        source, notes = extract_source(name, data, mime)
+        source, notes = extract_source(name, data, mime, assessment_only=assessment_only)
         connection.send(('ok', source, notes))
     except DocumentError as error:
         connection.send(('error', str(error), error.status, error.code))
@@ -99,3 +101,7 @@ def _run_parser(name, data, mime=None, *, timeout=DOCUMENT_PARSE_TIMEOUT, worker
 
 def extract_source_isolated(name, data, mime=None):
     return _run_parser(name, data, mime)
+
+
+def extract_assessment_source(name, data, mime=None):
+    return _run_parser(name, data, mime, worker=partial(_parse_document, assessment_only=True))

@@ -18,7 +18,7 @@ from .ai.generate_module import create_module, create_assessments
 from .types.schema import ExtractionResult
 from .utils.auth import authorize
 from .utils.documents import DocumentError, MAX_FILE_BYTES, MAX_TOTAL_BYTES, MAX_FILES, MAX_TEXT
-from .utils.document_process import extract_source_isolated as extract_source
+from .utils.document_process import extract_source_isolated as extract_source, extract_assessment_source
 from .utils.retrieval import blocking_job
 from .utils import job_journal
 
@@ -81,7 +81,7 @@ async def process_documents(files: list[UploadFile], job_id=None, *, assessment_
         if len(content) > MAX_FILE_BYTES or total > MAX_TOTAL_BYTES:
             raise DocumentError("Upload limit: 50 MB per file and 100 MB in total.", 413, "file_too_large")
         started = monotonic()
-        source, notes = await blocking_job(extract_source, upload.filename or "document", content, upload.content_type)
+        source, notes = await blocking_job(extract_assessment_source if assessment_only else extract_source, upload.filename or "document", content, upload.content_type)
         sources.append(source)
         warnings.extend(notes)
         blocks = source.get("blocks", [])

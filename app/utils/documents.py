@@ -33,15 +33,56 @@ class DocumentError(ValueError):
         self.status, self.code = status, code
 
 
-def ocr(image):
+
+def compact_grid(image):
+    """Make single-line summary rows readable without the ruled grid."""
+    w, h = image.size
+    if not (320 <= w <= 2200 and 160 <= h <= 3200):
+        return None
+    gray = image.convert("L")
+    dark = gray.point(lambda v: 255 if v < 105 else 0)
+    projection = dark.resize((1, h), Image.Resampling.BOX)
+    rules = [y for y in range(h) if projection.getpixel((0, y)) > 195]
+    spans = [(a + 1, b) for a, b in zip(rules, rules[1:]) if 12 <= b-a <= 90]
+    if len(spans) < 6:
+        return None
+    short = statistics.median(sorted(b-a for a,b in spans)[:5])
+    # The top border can be obscured by a banner. Include a possible header.
+    if rules[0] > short + 1:
+        spans.insert(0, (rules[0]-int(short), rules[0]))
+    strips = []
+    for a,b in spans:
+        if b-a > short * 1.35:
+            continue
+        band = gray.crop((0, a, w, b))
+        # Remove vertical borders. Keep normal character strokes.
+        columns = dark.crop((0, a, w, b)).resize((w, 1), Image.Resampling.BOX)
+        for x in range(w):
+            if columns.getpixel((x, 0)) > 245:
+                band.paste(255, (x, 0, x+1, b-a))
+        ink = band.point(lambda v: 0 if v < 142 else 255)
+        if ink.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)) > 130:
+            strips.append(ink)
+    height = sum(s.height+10 for s in strips)+10
+    if len(strips) < 3 or (w+20)*height > 650000:
+        return None
+    out = Image.new("L", (w+20, height), 255)
+    y = 10
+    for strip in strips:
+        out.paste(strip, (10, y))
+        y += strip.height+10
+    return out.resize((out.width*3, out.height*3), Image.Resampling.LANCZOS)
+
+
+def ocr(image, *, grid=False):
     import pytesseract
     if image.width * image.height > MAX_IMAGE_PIXELS:
         raise DocumentError("Image is too large to process safely.", 413, "image_too_large")
     if os.getenv("TESSERACT_CMD"):
         pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
     try:
-        return pytesseract.image_to_string(image, lang=os.getenv("OCR_LANGUAGES", "eng"),
-                                          config="-c preserve_interword_spaces=1", timeout=45)
+        return pytesseract.image_to_string(image, lang="eng" if grid else os.getenv("OCR_LANGUAGES", "eng"),
+                                          config="--psm 6" if grid else "-c preserve_interword_spaces=1", timeout=65 if grid else 45)
     except pytesseract.TesseractNotFoundError as exc:
         raise DocumentError("OCR is temporarily unavailable. Try a searchable PDF.", 503, "ocr_unavailable") from exc
     except (RuntimeError, pytesseract.TesseractError) as exc:
@@ -115,7 +156,7 @@ def inside(char, bbox):
     return bbox[0] <= x <= bbox[2] and bbox[1] <= y <= bbox[3]
 
 
-def extract_pdf(data, blocks, notes):
+def extract_pdf(data, blocks, notes, *, assessment_only=False):
     if not data.startswith(b"%PDF-"):
         raise DocumentError("The file is not a valid PDF.")
     with pdfplumber.open(io.BytesIO(data), strict_metadata=True) as pdf:
@@ -125,6 +166,16 @@ def extract_pdf(data, blocks, notes):
             raise DocumentError("The PDF contains no pages.", 422, "empty_document")
         if len(pdf.pages) > MAX_PAGES:
             raise DocumentError(f"PDFs may contain at most {MAX_PAGES} pages.", 413, "too_many_pages")
+        # A dated, searchable test section needs no OCR of question illustrations.
+        if assessment_only:
+            header = " ".join((pdf.pages[0].extract_text() or "").split())[:350]
+            if re.search(r"SEMESTER TEST\s*[-–]\s*Session \d+ 20\d\d/\d\d/\d\d", header, re.I) and re.search(r"Section \d+ \([A-Za-z ]+\)", header):
+                for number, page in enumerate(pdf.pages, 1):
+                    native = page.extract_text() or ""
+                    for line in native.splitlines():
+                        blocks.add(line, number)
+                notes.append("Test section read from searchable text only. Check images and other sections separately.")
+                return
         for number, page in enumerate(pdf.pages, 1):
             native = page.extract_text() or ""
             if sum(c.isalnum() for c in native) < 3:
@@ -189,7 +240,7 @@ def read_image(data):
         return image
 
 
-def extract_source(name, data, mime=None):
+def extract_source(name, data, mime=None, *, assessment_only=False):
     name = name.replace("\\", "/").split("/")[-1][:180]  # Metadata, never a filesystem path.
     suffix = Path(name).suffix.lower()
     allowed = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -199,7 +250,7 @@ def extract_source(name, data, mime=None):
     notes, blocks = [], Blocks(name)
     try:
         if suffix == ".pdf":
-            extract_pdf(data, blocks, notes)
+            extract_pdf(data, blocks, notes, assessment_only=assessment_only)
         elif suffix == ".docx":
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 if sum(item.file_size for item in archive.infolist()) > MAX_TOTAL_BYTES:
@@ -224,7 +275,16 @@ def extract_source(name, data, mime=None):
             with read_image(data) as img:
                 if img.format != ("PNG" if suffix == ".png" else "JPEG"):
                     raise DocumentError("Image format does not match its extension.", 415, "unsupported_file")
-                blocks.ocr_text(ocr(img), 1)
+                grid = compact_grid(img) if assessment_only else None
+                if grid is not None:
+                    summary = ocr(grid, grid=True)
+                    if (re.search(r"\b[A-Z]{4}\s?\d{3}\b", summary)
+                            and re.search(r"\bTEST\s*\d", summary, re.I)
+                            and re.search(r"\bSU\s*\d", summary, re.I)):
+                        blocks.ocr_text(summary, 1)
+                        notes.append("Only single-line timetable summaries were read. Check longer rows separately.")
+                if not blocks.items:
+                    blocks.ocr_text(ocr(img), 1)
             notes.append(f"{name}: OCR was used; verify tables, dates and marks.")
     except DocumentError:
         raise

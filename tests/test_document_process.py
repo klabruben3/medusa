@@ -77,3 +77,40 @@ class DocumentProcessTests(unittest.TestCase):
                 _run_parser('plan.pdf', b'private-fixture', worker=malformed, timeout=30)
         self.assertTrue(created)
         self.assertTrue(all(not directory.exists() for directory in created))
+
+
+class AssessmentReadTests(unittest.TestCase):
+    def test_section_does_not_ocr_embedded_question_graphics(self):
+        from reportlab.pdfgen.canvas import Canvas
+        from PIL import Image
+        from app.utils.documents import extract_source
+        data = io.BytesIO()
+        doc = Canvas(data)
+        doc.drawString(40, 700, "STAT 210 SEMESTER TEST - Session 1 2025/04/16")
+        doc.drawString(40, 680, "Section 2 (Python)")
+        doc.drawInlineImage(Image.new("RGB", (210, 180), "red"), 40, 330)
+        doc.save()
+        with patch("app.utils.documents.ocr", side_effect=AssertionError("unnecessary OCR")):
+            src, notes = extract_source("test.pdf", data.getvalue(), assessment_only=True)
+        self.assertIn("2025/04/16", src["text"])
+        self.assertIn("searchable text only", notes[0])
+
+    def test_grid_keeps_heading_and_splits_out_summary(self):
+        from PIL import Image, ImageDraw
+        from app.utils.documents import compact_grid, extract_source
+        img = Image.new("RGB", (520, 320), "white")
+        self.assertIsNone(compact_grid(img))
+        draw = ImageDraw.Draw(img)
+        draw.text((5, 20), "STAT210", fill="black")
+        for y in range(36, 310, 20):
+            draw.line((0, y, 519, y), fill="black")
+        self.assertLess(compact_grid(img).crop((0,0,500,90)).getextrema()[0], 80)
+        data = io.BytesIO()
+        img.save(data, format="PNG")
+        with patch("app.utils.documents.ocr", return_value="STAT210 March SU1-SU3 TEST 1") as reader:
+            _, notes = extract_source("test.png", data.getvalue(), assessment_only=True)
+            self.assertEqual(reader.call_args.kwargs, {"grid": True})
+            self.assertIn("single-line", notes[0])
+        with patch("app.utils.documents.ocr", side_effect=["no matches", "full text"]):
+            src, _ = extract_source("test.png", data.getvalue(), assessment_only=True)
+            self.assertEqual(src["text"], "full text")
