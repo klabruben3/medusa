@@ -11,6 +11,8 @@ from app.utils.document_process import _run_parser, extract_source_isolated
 from app.utils.documents import DocumentError
 
 
+# Failure simulations use the production startup budget on Windows.
+# Only the deliberate hang sets a short deadline.
 def crash(connection, *_):
     os._exit(7)
 
@@ -47,7 +49,7 @@ class DocumentProcessTests(unittest.TestCase):
     def test_crashed_native_child_is_a_retryable_failure_and_does_not_kill_the_parent(self):
         before = {child.pid for child in multiprocessing.active_children()}
         with self.assertRaises(DocumentError) as result:
-            _run_parser('plan.pdf', b'private-fixture', worker=crash, timeout=10)
+            _run_parser('plan.pdf', b'private-fixture', worker=crash)
         self.assertEqual(result.exception.code, 'document_parser_unavailable')
         self.assertEqual(result.exception.status, 503)
         self.assertNotIn('private-fixture', str(result.exception))
@@ -62,7 +64,7 @@ class DocumentProcessTests(unittest.TestCase):
 
     def test_malformed_child_result_never_becomes_a_completed_document(self):
         with self.assertRaises(DocumentError) as result:
-            _run_parser('plan.pdf', b'fixture', worker=malformed, timeout=10)
+            _run_parser('plan.pdf', b'fixture', worker=malformed)
         self.assertEqual(result.exception.code, 'document_parser_unavailable')
 
     def test_private_ocr_scratch_is_removed_after_a_failed_child(self):
@@ -74,7 +76,7 @@ class DocumentProcessTests(unittest.TestCase):
             return directory
         with patch('app.utils.document_process.tempfile.TemporaryDirectory', side_effect=temporary):
             with self.assertRaises(DocumentError):
-                _run_parser('plan.pdf', b'private-fixture', worker=malformed, timeout=30)
+                _run_parser('plan.pdf', b'private-fixture', worker=malformed)
         self.assertTrue(created)
         self.assertTrue(all(not directory.exists() for directory in created))
 

@@ -108,3 +108,49 @@ class DirectTests(unittest.IsolatedAsyncioTestCase):
                          ("Class Test 1", "2025-07-28", "2025-08-01", "1.6"))
         row[0] = "28/07 – 01/07"
         self.assertIsNone(direct_schedule(sources("STAT210 Work Schedule 2025", [row]), True))
+
+    def test_reordered_guide_and_rules(self):
+        header = "\n".join(["STAT 210", "Module title: Sampling methods", "Lecturer: Dr Example",
+                            "Email: example@example.org", "Office: A12", "Consultation hours: Tue 10",
+                            "Semester start: 2027-02-01", "Semester end: 2027-05-31",
+                            "Exam admission: 40%", "Exam subminimum: 35%", "Final minimum: 50%",
+                            "Final module mark: 55% PM + 45% exam"])
+        cols = ["Marks", "Activity", "Units", "Weight (%)", "Deadline"]
+        a = ["25", "Quiz 1", "2", "12,5%", "10 Mar 2027"]
+        b = ["75", "Practical 1", "3-4", "87.5%", "2027-03-21"]
+        data = sources(header, [cols, a, cols, b])
+        m = direct_schedule(data, False).module
+        self.assertEqual((m.code, m.lecturer, m.office, m.email, m.consultationHours),
+                         ("STAT210", "Dr Example", "A12", "example@example.org", "Tue 10"))
+        self.assertEqual([c.weight for c in m.participationFormula.components], [12.5, 87.5])
+        self.assertEqual([c.componentId for c in m.participationFormula.components], [i.id for i in m.assessments])
+        self.assertEqual((m.finalMarkFormula.participationWeight, m.finalMarkFormula.examWeight), (55, 45))
+        rules = m.passRequirements
+        self.assertEqual((rules.participationMin, rules.examMin, rules.finalMin), (40, 35, 50))
+        for bad in [header + "\nLecturer: Different", header.replace("55%", "54%"),
+                    header + "\nABC123", header.replace("40%", "140%")]:
+            self.assertIsNone(direct_schedule(sources(bad, [cols, a, b]), False))
+        for rows in [[a, a], [a], [a, b[:-1]], [a, b[:-1]+["2027-06-12"]]]:
+            self.assertIsNone(direct_schedule(sources(header, [cols]+rows), False))
+
+    def test_scan_alignment_and_missing_year(self):
+        text = "Assessment   Date   Total marks   Study units\nAssignment 3   18 April 2027   80   3-6"
+        data = sources("SCI215", [])
+        block = data[0]["blocks"][1]
+        block.update(metadata={"origin": "ocr"}, content=text)
+        a, = direct_schedule(data, True).assessments
+        self.assertEqual((a.name, a.date, a.maxScore, a.weight, a.studyUnits),
+                         ("Assignment 3", "2027-04-18", 80, -1, "3-6"))
+        for bad in [text.replace(" 2027", ""), text.replace("18 April", "31 April"),
+                    text.replace("80", "8O"), text.replace("Date", "Date   Date")]:
+            block["content"] = bad
+            self.assertIsNone(direct_schedule(data, True))
+
+    async def test_unreviewed_account_never_opens_client_even_without_key(self):
+        from app.ai.generate_module import create_assessments, create_module
+        with patch.dict("os.environ", {}, clear=True), patch("app.ai.generate_module.AsyncGroq") as client:
+            for extract in (create_module, create_assessments):
+                with self.assertRaises(DocumentError) as error:
+                    await extract([])
+                self.assertEqual(error.exception.code, "provider_review_required")
+            client.assert_not_called()

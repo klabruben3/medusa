@@ -1,10 +1,10 @@
 """Read explicit course schedules without sending document content to a provider."""
-import json
 import re
 from datetime import date
 
 from ..types.schema import AssessmentComponent, ExtractionResult, Module
 from .generate_module import AssessmentDraft
+from .labelled_guide import labelled_guide, table_rows
 
 MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
 DAY = r"(\d{1,2})\s+([A-Za-z]{3,9})"
@@ -170,10 +170,13 @@ def direct_schedule(sources, assessment_only):
         if course:
             return course
         rows = [[" ".join(c.split()) for c in row] for block in blocks
-                if block.get("type") == "table" for row in json.loads(block["content"])["rows"]]
+                if block.get("type") == "table" for row in table_rows(block)]
         if not rows or len(rows) > 400:
             return None
         text = "\n".join(b["content"] for b in blocks if b.get("type") != "table")
+        labelled = labelled_guide(text, rows, assessment_only)
+        if labelled:
+            return labelled
         combined = text + "\n" + "\n".join(" ".join(row) for row in rows)
         years = set(re.findall(r"\b20\d{2}\b", combined))
         codes = set(re.findall(r"\b[A-Z]{3,6}\d{3}\b", re.sub(r"(?im)^Prerequisites?:[^\n]*", "", combined)))

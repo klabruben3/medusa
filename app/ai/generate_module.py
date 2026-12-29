@@ -12,7 +12,7 @@ from ..types.schema import BaseModel, AssessmentComponent, ExtractionResult, Mod
 from ..utils.documents import DocumentError
 from ..utils.validation import validate_module
 from .evidence import collect_evidence
-from .provider import complete
+from .provider import complete, verify_processing_review
 from .partials import PARTIALS
 
 load_dotenv()
@@ -173,6 +173,7 @@ def link_individual_weights(part):
 
 
 async def create_module(sources, ingestion_id=None):
+    verify_processing_review()
     if not os.getenv("GROQ_API_KEY"):
         raise DocumentError("Medusa is missing GROQ_API_KEY. Set it in Render.", 503, "missing_groq_api_key")
     # Provider retries are explicitly budgeted by our scheduler, not hidden SDK calls.
@@ -210,6 +211,7 @@ uploadYear. Use -1 for unknown weight or maximum. Do not assign category weights
 
 
 async def create_assessments(sources, ingestion_id=None):
+    verify_processing_review()
     if not os.getenv("GROQ_API_KEY"):
         raise DocumentError("Extraction is unavailable.", 503, "missing_groq_api_key")
     async with AsyncGroq(timeout=60, max_retries=0) as client:
