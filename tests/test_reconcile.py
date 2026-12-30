@@ -13,6 +13,26 @@ def plan(text="MATH123 2026\nMonday 13-Jul Lecture\n16:15-17:45 TEST 1 (LE_SU 2.
 
 
 class ReconcileTests(unittest.TestCase):
+    def test_group_timetables_omit_disputed_slots(self):
+        pages = [(i, f"MATH123 2025 (PM_{i})\n18-Feb Lecture\n{t}-17:45 TUT + TEST 2 (LE/SU 1.1 - 1.4)") for i,t in [(1,"09:15"),(2,"16:15")]]
+        result = reconcile([{"pages":pages,"blocks":[],"text":pages[0][1]}],True)
+        self.assertEqual(len(result.assessments),1)
+        self.assertEqual(result.assessments[0].date,"2025-02-18")
+        self.assertIsNone(result.assessments[0].time)
+
+    def test_assessment_specific_marks(self):
+        for label, expected in [("20",20), ("20%",-1), ("20 Maximum marks: 25",-1), ("20/50",-1)]:
+            source = plan(f"""QAVR627 Document import verification
+Semester, 1 February 2026 - 30 November 2026
+Assessment 1: [50%] Maximum marks: {label}
+Assessment 2: [50%] Maximum marks: 40
+Module mark calculation: Assessment 1 (50%) + Assessment 2 (50%)
+Complete a minimum of 60% of all assessments and achieve a final module mark of at least 50% to pass QAVR627.""")
+            for scope in (True,False):
+                r = reconcile([source],scope)
+                rows = r.assessments if scope else r.module.assessments
+                self.assertEqual([a.maxScore for a in rows], [expected,40])
+
     def test_guide_with_schedule_and_supplement(self):
         supplement=plan("MATH123 General Information 2026\nSemester Start: 2026-07-01\nSemester End: 2026-11-30\nLecturer: Dr Example")
         for src in ([guide(),plan(),supplement],[supplement,plan(),guide(),plan()]):

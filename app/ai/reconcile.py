@@ -119,6 +119,26 @@ def schedule(source):
         return None
     code = match[1]+match[2]
     year = int(year)
+    # Parallel cohort timetables may share dates but use different lecture slots.
+    if len(pages) > 1 and all(re.match(
+            r"^([A-Z]{4})\s?(\d{3})\s+(20\d\d)\s+\([A-Z]+_\d+", t.strip()) for _,t in pages):
+        groups = [schedule({"pages": [page]}) for page in pages]
+        if any(not group or group.code != code for group in groups):
+            reject("Check the module and class groups on the timetable.")
+        common = []
+        for row in groups[0].assessments:
+            matches = [[a for a in group.assessments if a.name == row.name] for group in groups]
+            if any(len(m) != 1 for m in matches):
+                continue
+            if len({(m[0].date, m[0].studyUnits, m[0].type) for m in matches}) != 1:
+                continue
+            if len({m[0].time for m in matches}) > 1:
+                row.time = None
+            common.append(row)
+        if not common:
+            reject("No matching class test dates across groups. Choose your class timetable.")
+        return AssessmentDraft(code=code, assessments=common, conflicts=[], warnings=[
+            "Only tests matching across class groups are included. Check group-specific times and any other activities separately."])
     items, evidence = [], []
     def add(name, kind, when, number, units=None, clock=None, weight=-1, start=None):
         if start and when < start:
@@ -201,8 +221,14 @@ def weighted_plan(source):
         available, due = field("available"), field("deadline")
         if available and due and available > due:
             reject("Availability starts after the deadline.")
+        # Scope explicit maxima to this numbered row. Percentages are weights.
+        labels = re.findall(r"\b(?:max(?:imum)?\s+(?:marks?|score)|total marks?)\s*[:=]\s*(\d+(?:[.,]\d+)?)(?![\d.,]\d)(?!\s*[%/])\b", row, re.I)
+        maxima = {float(v.replace(",", ".")) for v in labels}
+        maximum = next(iter(maxima)) if len(maxima) == 1 else -1
+        if not 0 < maximum <= 9999:
+            maximum = -1
         items.append(AssessmentComponent(id="plan-"+number, name="Assessment "+number,
-            type="assignment", date=due, dateAvailable=available, weight=int(weight), maxScore=-1))
+            type="assignment", date=due, dateAvailable=available, weight=int(weight), maxScore=maximum))
     completion, final = int(limits[1]), int(limits[2])
     if max(completion,final) > 100:
         reject("Invalid pass requirements.")
@@ -263,8 +289,7 @@ def reconcile(sources, assessment_only):
         opening = first_text(source).strip()
         title = opening.partition("\n")[0]
         facts = cover_evidence(source) if not source.get("guide") else {}
-        if facts.get("conflict") and len(sources)>1:
-            reject(prefix+" has conflicting mark totals. Review it separately.")
+        scoped_plan = False
         # A filename can veto scheduling, never supply identity, dates or marks.
         named_reference = re.search(r"(?i)(?:^|[ _.-])(?:memo(?:randum)?|feedback|solutions?)(?=[ _.-]|$)",source.get("filename",""))
         if facts.get("reference") or (named_reference and not source.get("guide")):
@@ -309,6 +334,7 @@ def reconcile(sources, assessment_only):
             result = guide_draft(source["guide"]) if "guide" in source else tutorial_header(source)
             if not result:
                 result = weighted_plan(source)
+                scoped_plan = result is not None
             if not result:
                 result = course(source, schedule)
             if not result and not assessment_only:
@@ -342,7 +368,9 @@ def reconcile(sources, assessment_only):
             if len(sources)==1:
                 return None
             reject(f"{prefix} could not be matched. Upload it separately to avoid mixing courses.")
-        if facts.get("conflict"):
+        if facts.get("conflict") and not scoped_plan:
+            if len(sources)>1:
+                reject(prefix+" has conflicting mark totals. Review it separately.")
             targets = result.module.assessments if isinstance(result, ExtractionResult) else result.assessments
             for target in targets:
                 target.maxScore=-1

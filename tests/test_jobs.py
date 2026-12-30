@@ -24,14 +24,34 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         extraction_jobs.clear()
         await self.client.aclose()
 
-    async def test_assessment_brief_without_module_or_formula(self):
+    async def test_lost_response_rejoins_only_same_owner_and_scope(self):
+        from uuid import uuid4
+        key = {"Idempotency-Key": str(uuid4())}
+        url = "/extractions?scope=assessments"
+        with patch("app.main.authorize", new=AsyncMock(return_value="owner")) as auth, \
+             patch("app.main.process_documents", new=AsyncMock(side_effect=DocumentError("test", 422, "test"))):
+            first = await self.client.post(url, headers=key, files={"files": ("brief.pdf", b"test")})
+            self.assertEqual(first.status_code, 202)
+            again = await self.client.post(url, headers=key)
+            self.assertEqual(first.json(), again.json())
+            self.assertEqual(len(extraction_jobs), 1)
+            self.assertEqual(sum(not call.kwargs for call in auth.await_args_list), 1)
+            self.assertEqual((await self.client.post("/extractions", headers=key)).status_code, 409)
+            auth.return_value = "someone-else"
+            self.assertNotEqual((await self.client.post(url, headers=key)).status_code, 202)
+
+    @patch.dict("os.environ", {"GROQ_API_KEY": "offline-test"})
+    @patch("app.ai.generate_module.AsyncGroq")
+    @patch("app.ai.generate_module.verify_processing_review")
+    @patch("app.ai.provider.verify_processing_review")
+    async def test_assessment_brief_without_module_or_formula(self, *_mocks):
         from app.ai.generate_module import AssessmentDraft
         item = sample().assessments[0]
         item.score, item.completed = 9, True
         item.studyUnits = "Unit 3"
         response = AssessmentDraft(code="", assessments=[item], warnings=[], conflicts=[])
         with patch("app.main.authorize", new=AsyncMock(return_value="owner")), \
-             patch("app.main.extract_source", return_value=({"text": "Unit 3"}, [])), \
+             patch("app.main.extract_assessment_source", return_value=({"text": "Unit 3"}, [])), \
              patch("app.ai.generate_module.collect_evidence", new=AsyncMock(return_value=({"grading": []}, []))), \
              patch("app.ai.generate_module.run_worker", new=AsyncMock(return_value=response)) as worker:
             invalid = await self.client.post("/extractions?scope=anything")
@@ -48,7 +68,11 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("score", row)
             self.assertNotIn("completed", row)
 
-    async def test_pdf_through_assessment_schema(self):
+    @patch.dict("os.environ", {"GROQ_API_KEY": "offline-test"})
+    @patch("app.ai.generate_module.AsyncGroq")
+    @patch("app.ai.generate_module.verify_processing_review")
+    @patch("app.ai.provider.verify_processing_review")
+    async def test_pdf_through_assessment_schema(self, *_mocks):
         import io
         from types import SimpleNamespace
         from reportlab.pdfgen import canvas

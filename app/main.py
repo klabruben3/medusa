@@ -25,7 +25,7 @@ from .utils import job_journal
 app = FastAPI()
 app.add_middleware(CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:3000,https://academiq-nwu.vercel.app").split(","),
-    allow_credentials=True, allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
+    allow_credentials=True, allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type", "Idempotency-Key"])
 logger = logging.getLogger(__name__)
 MAX_REQUEST_BYTES = MAX_TOTAL_BYTES + 1024 * 1024
 PROCESSING_TIMEOUT = 240
@@ -342,6 +342,22 @@ async def admit(request, proposal=None, provider="azure", *, assessment_only=Fal
     try:
         owner = await authorize(request, consume_quota=False)
         prune_jobs()
+        # One browser action, including retransmits after a lost 202 response.
+        # Use the same owner isolation and TTL as polling, before consuming quota.
+        key = request.headers.get("idempotency-key") if not proposal else None
+        if key is not None:
+            from uuid import UUID
+            try:
+                if str(UUID(key)) != key:
+                    raise ValueError
+            except ValueError:
+                raise DocumentError("Invalid upload identifier.", 400, "invalid_request_id")
+            for prior in extraction_jobs.values():
+                if prior["owner"] == owner and prior.get("upload_key") == key:
+                    if prior["assessment_only"] != assessment_only:
+                        raise DocumentError("Different import scope.", 409, "scope_mismatch")
+                    return JSONResponse({"jobId": prior["id"], "status": "processing",
+                                         "durable": prior.get("journal") is not None}, status_code=202)
         if owner in active_jobs or len(active_jobs) >= int(os.getenv("MAX_CONCURRENT_EXTRACTIONS", "1")) or len(extraction_jobs) >= 100:
             raise DocumentError("Extraction is busy. Please retry shortly.", 429, "rate_limited")
         active_jobs.add(owner)
@@ -363,6 +379,7 @@ async def admit(request, proposal=None, provider="azure", *, assessment_only=Fal
             elif not assessment_only:
                 # Assessment drafts belong to the open editor. Only full modules can be restored by Notifications.
                 job["journal"] = await job_journal.start(request, job_id, len(files))
+            job["upload_key"] = key
             job["assessment_only"] = assessment_only
             job["task"] = asyncio.create_task(execute_job(job, files, form))
             extraction_jobs[job_id] = job
