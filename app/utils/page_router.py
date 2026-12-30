@@ -7,11 +7,43 @@ PAPER = re.compile(r"\b(?:type of assessment|modulekode|module code|(?:class |se
 RELEVANT = re.compile(r"\b(?:exam\w*|assess\w*|marks?|test\w*|toets\w*|quiz\w*|assignments?|participation|grading|practical\w*|lecturer|office hours|contact details|semester|deadlines?|due dates?|study units?|module code|module information)\b", re.I)
 
 
+def vector_cover(pdf, data, blocks, notes):
+    """Avoid expanding thousands of handwritten pen paths into Python objects."""
+    import pypdfium2 as pdfium
+    from pypdfium2 import raw
+    with pdfium.PdfDocument(data) as doc:
+        page=doc[0]
+        try:
+            if raw.FPDFPage_CountObjects(page) < 60:
+                return False
+            layer=page.get_textpage()
+            try:
+                if layer.count_chars() >= 3:
+                    return False
+            finally:
+                layer.close()
+        finally:
+            page.close()
+    from .documents import render, ocr, scan_header
+    with render(pdf.pages[0]) as raster:
+        text=ocr(raster)
+        scan_header(blocks,raster,text)
+    blocks.paper=text[:2100]
+    blocks.pages=[(1,text)]
+    blocks.scanned_paper=True
+    blocks.ocr_text(text,1)
+    notes.append("Only the handwritten cover was read. Verify the heading and provide the schedule separately.")
+    return True
+
+
 def select_pages(pdf, data, blocks, notes):
     """Return selected 1-based page numbers, or None to keep standard layout handling."""
     if len(pdf.pages) > 300:
         raise DocumentError("Use a shorter PDF containing the cover, grading and schedule pages.", 413, "too_many_pages")
-    first = pdf.pages[0].extract_text() or ""
+    if vector_cover(pdf,data,blocks,notes):
+        return set()
+    from ..ai.marking import normalize_sitting
+    first = normalize_sitting(pdf.pages[0].extract_text() or "")
     if len(pdf.pages) > MAX_PAGES and not SCHEDULE.search(first[:700]):
         raise DocumentError("This long PDF needs a recognizable guide or schedule. Upload the relevant pages separately.",
                             413, "too_many_pages")
@@ -67,7 +99,9 @@ def select_pages(pdf, data, blocks, notes):
         from .documents import render, ocr
         with render(pdf.pages[0]) as raster:
             header = ocr(raster)
-        if PAPER.search(header[:1600]) and re.search(r"\b[A-Z]{4} ?\d{3}\b", header[:1600]):
+            from .documents import scan_header
+            scan_header(blocks,raster,header)
+        if getattr(blocks,"ink_header",None) or (PAPER.search(header[:1600]) and re.search(r"\b[A-Z]{4} ?\d{3}\b", header[:1600])):
             blocks.paper = header[:2100]
             blocks.scanned_paper = True
             blocks.ocr_text(blocks.paper, 1)

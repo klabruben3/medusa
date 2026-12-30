@@ -57,4 +57,6 @@ class PartialTests(unittest.TestCase):
     def test_same_title_different_year_or_type(self):
         with self.assertRaises(DocumentError):
             reconcile([sheet("MATH123 Tutorial 1 2026 Max: 25"),sheet("MATH123 Tutorial 1 2025 Max: 25")],True)
-        self.assertIsNone(reconcile([sheet("MATH123 Tutorial 1 2026\nMemorandum")],True))
+        with self.assertRaises(DocumentError) as err:
+            reconcile([sheet("MATH123 Tutorial 1 2026\nMemorandum")],True)
+        self.assertEqual(err.exception.code,"reference_only")

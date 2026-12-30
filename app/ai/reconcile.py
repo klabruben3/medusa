@@ -3,6 +3,7 @@ import re
 from datetime import date
 from .fragments import (fragment, tutorial_header, ReviewedBrief, RowEvidence, heading_year, present,
                         evidence_note, incomplete_module, first_text, PRACTICE)
+from .marking import verified_maximum, normalize_sitting, cover_evidence, describe, TableConflict
 from .course_rules import course, link_groups
 from .direct_schedule import direct_schedule, guide_draft, iso
 from .generate_module import AssessmentDraft
@@ -60,7 +61,7 @@ def scanned_header(text):
 
 def paper(text, scanned=False, allow_partial=False):
     text, review = scanned_header(text) if scanned else (text, [])
-    header = " ".join(text.split())
+    header = normalize_sitting(" ".join(text.split()))
     header = re.sub(r"\s*/\s*(?=(?:max|maks|time|tyd|duration|tydsduur|marks)\b)", " ", header, flags=re.I)
     # Split bilingual table headers can place the value above the translated label.
     header = re.sub(r"\b(max|maks|duration|tydsduur|time|tyd)\s*/\s*(?=\d)", r"\1: ", header, flags=re.I)
@@ -86,6 +87,11 @@ def paper(text, scanned=False, allow_partial=False):
     if not when and not allow_partial:
         return None
     marks = unique([int(v) for v in re.findall(r"\b(?:max(?:imum)?(?: marks)?|maks|marks|total marks)\s*[:.]\s*([1-9]\d{0,3})\b",header[:1200],re.I)], "maximum marks")
+    try:
+        marks = verified_maximum(text, marks)
+    except TableConflict:
+        marks = None
+        review.append("The marking table disagrees with its total. Verify the maximum manually.")
     periods = set()
     for length, unit in re.findall(r"\b(?:duration|tydsduur|duur)\s*:\s*(\d{1,3})\s*(hours?|uur|h|minutes?|min|mins)\b",header[:1250],re.I):
         minutes = int(length) * (60 if unit.lower() in ("hour","hours","uur","h") else 1)
@@ -256,6 +262,21 @@ def reconcile(sources, assessment_only):
         prefix=f"Document {index}"
         opening = first_text(source).strip()
         title = opening.partition("\n")[0]
+        facts = cover_evidence(source) if not source.get("guide") else {}
+        if facts.get("conflict") and len(sources)>1:
+            reject(prefix+" has conflicting mark totals. Review it separately.")
+        # A filename can veto scheduling, never supply identity, dates or marks.
+        named_reference = re.search(r"(?i)(?:^|[ _.-])(?:memo(?:randum)?|feedback|solutions?)(?=[ _.-]|$)",source.get("filename",""))
+        if facts.get("reference") or (named_reference and not source.get("guide")):
+            detail = describe(facts)
+            note = "Answer or feedback material. No new assessment scheduled."
+            if detail:
+                note += " Review " + detail + " against the original."
+            if len(sources)==1:
+                raise DocumentError(note,422,"reference_only")
+            notes.append(prefix+" · "+note)
+            ignored += 1
+            continue
         if (PRACTICE.search(title[:220]) or re.search(
                 r"(?im)^\s*(?:memo(?:randum)?|solutions?|model answers?|antwoorde)\s*$",opening[:220])
                 or re.search(r"(?i)\b(?:mock|practice test|oefentoets)\b",opening[:220])) and not source.get("guide"):
@@ -263,6 +284,26 @@ def reconcile(sources, assessment_only):
                 return None
             ignored += 1
             notes.append(prefix+" · Practice or answer material excluded.")
+            continue
+        if source.get("inkHeader",{}).get("unresolvedAssignment"):
+            raise DocumentError("Handwritten class assignment. Confirm its number and date against the schedule.",422,"partial_scan")
+        if source.get("inkHeader",{}).get("ambiguousTutorial"):
+            if len(sources)>1:
+                reject(prefix+" has a tutorial variant or inconsistent numbers. Check the original.")
+            raise DocumentError("Check the tutorial number and version on the cover and footer. No assessment created.",422,"partial_scan")
+        # Marked answer sheets and repeat sittings can have identical headers.
+        # Without reliable paper metadata, keep only evidence for manual review.
+        if source.get("scannedPaper") and re.search(
+                r"(?i)\b(?:surname|student\s*(?:no|number)|voorletters)\b", opening[:440]
+        ) and not re.search(r"(?i)\b(?:duration|tydsduur|type of assessment|exam|modulekode|deadline|due date)\b", opening[:1200]):
+            detail = describe(facts)
+            note = "Check this scanned answer form against the assessment schedule."
+            if detail:
+                note += " Verify " + detail + "."
+            if len(sources)==1:
+                raise DocumentError(note,422,"partial_scan")
+            ignored += 1
+            notes.append(prefix+" · "+note)
             continue
         try:
             result = guide_draft(source["guide"]) if "guide" in source else tutorial_header(source)
@@ -295,9 +336,17 @@ def reconcile(sources, assessment_only):
         except (ValueError, TypeError, IndexError):
             reject(f"{prefix} has ambiguous dates or invalid fields. Check the original.")
         if not result:
+            if len(sources)==1 and source.get("inkHeader") and describe(facts):
+                raise DocumentError("Partial scan. Verify "+describe(facts)+
+                    " and add a clear cover or schedule. No assessment created.",422,"partial_scan")
             if len(sources)==1:
                 return None
             reject(f"{prefix} could not be matched. Upload it separately to avoid mixing courses.")
+        if facts.get("conflict"):
+            targets = result.module.assessments if isinstance(result, ExtractionResult) else result.assessments
+            for target in targets:
+                target.maxScore=-1
+            notes.append(prefix+" · Conflicting totals. Confirm maximum marks manually.")
         notes.extend(f"{prefix} · {n}" for n in result.warnings)
         if isinstance(result,ExtractionResult):
             if result.gradingGroups:

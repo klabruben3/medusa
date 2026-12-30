@@ -1,0 +1,9 @@
+# Reviewing scanned covers and marking tables
+
+The local review path reads the cover, tries two additional sizes and separates coloured handwriting from print. Numeric cover hints need consistent readings. A handwriting hint alone cannot schedule an assessment. When the cover appears to be a marked answer form, check the assessment schedule separately. A filename can prevent scheduling when explicitly labelled as feedback or a memorandum. It cannot supply a course code, date, mark or weight.
+
+The optional English recognizer uses ONNX Runtime on the CPU. The application never downloads a model or calls a recognition API. Leave MEDUSA_INK_MODEL unset for system OCR only. The private evaluation used the existing onnxruntime 1.28.0 environment and a separately staged [RapidOCR English PP-OCRv5 model](https://github.com/RapidAI/RapidOCR/blob/main/python/rapidocr/default_models.yaml), version 3.10.0 of the model catalogue. The pinned SHA-256 is in app/utils/local_ink.py. Set MEDUSA_INK_MODEL only in the evaluation process, pointing to the verified en_PP-OCRv5_rec_mobile.onnx file. No weights, user documents or generated OCR text belong in source control. Verify resource use and licensing before any distribution.
+
+The parser checks bilingual Total / Totaal rows against their components. It accepts totals above the components or after them, including interleaved labels. Conflicting tables leave the maximum blank on a single partial paper. A conflicting bundle needs separate review. Do not treat handwritten grades, individual question marks or question numbers as a denominator.
+
+Run the test_marking, test_fragments and test_reconcile unittest suites. When testing real documents separately, measure cover evidence and unwanted draft proposals independently. A safe rejection can still be a missed reading.

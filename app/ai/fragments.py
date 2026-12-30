@@ -112,13 +112,6 @@ def fragment(source, paper):
         number=re.search(r"\bPaper(?:\s*/\s*Vraestel)?\s+(\d{1,2})\b",flat[:2100],re.I)
         if number and not item.date and re.search(r"(?i)Paper [12]/Vraestel [12]",flat):
             item.name+=" Paper "+number[1]
-        if item.maxScore<0:
-            # A printed total above a row of component marks is usable only if the sum agrees.
-            grid=re.search(r"\b(\d{1,3}) Total/ Totaal ((?:\d{1,3} ){1,35})Examiner\b",flat[:1900],re.I)
-            if not grid:
-                grid=re.search(r"\b(\d{1,3}) Total/ ((?:\d{1,3} ){1,35})Totaal Examiner\b",flat[:1900],re.I)
-            if grid and 0<int(grid[1])==sum(map(int,grid[2].split())):
-                item.maxScore=int(grid[1])
         return result
     candidates=list(ACTIVITY.finditer(top[:190]))
     if not candidates:

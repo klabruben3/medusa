@@ -164,6 +164,15 @@ def inside(char, bbox):
     return bbox[0] <= x <= bbox[2] and bbox[1] <= y <= bbox[3]
 
 
+def scan_header(blocks, raster, text):
+    from .ink_header import read_header
+    try:
+        blocks.ink_header = read_header(raster, text, ocr)
+    except DocumentError as exc:
+        if exc.code not in ("ocr_failed","ocr_unavailable"):
+            raise
+
+
 def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=False):
     if not data.startswith(b"%PDF-"):
         raise DocumentError("The file is not a valid PDF.")
@@ -219,6 +228,9 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
                         blocks.ocr_text(recognized, number)
                         if guide_review:
                             blocks.pages[-1] = (number, recognized)
+                            if number == 1:
+                                scan_header(blocks, raster, recognized)
+                                blocks.scanned_paper = True
                             if number == 1 and assessment_only:
                                 blocks.paper = recognized[:2100]
                                 blocks.scanned_paper = True
@@ -356,6 +368,9 @@ def extract_source(name, data, mime=None, *, assessment_only=False, guide_review
                 if not blocks.items:
                     recognized = ocr(img)
                     blocks.ocr_text(recognized, 1)
+                    if guide_review:
+                        scan_header(blocks,img,recognized)
+                        blocks.scanned_paper=True
                     if assessment_only and guide_review and re.search(r"(?i)module ?code|modulekode",recognized[:1000]):
                         blocks.paper=recognized[:2100]
                         blocks.scanned_paper=True
@@ -368,9 +383,13 @@ def extract_source(name, data, mime=None, *, assessment_only=False, guide_review
         if isinstance(exc.__context__, PDFPasswordIncorrect):
             raise DocumentError("Password-protected PDFs are not supported.", 422, "encrypted_pdf") from exc
         raise DocumentError("Could not read the document. Upload an unencrypted, readable file.") from exc
+    if not blocks.items and getattr(blocks, "ink_header", None):
+        from ..ai.marking import describe
+        blocks.add(describe(blocks.ink_header) or "Unconfirmed activity",1,origin="ocr")
     if not blocks.items:
         raise DocumentError("No readable text was found in the document.", 422, "empty_document")
-    return {**({"pages": blocks.pages} if hasattr(blocks, "pages") else {}),
+    return {**({"inkHeader": blocks.ink_header} if getattr(blocks,"ink_header",None) else {}),
+            **({"pages": blocks.pages} if hasattr(blocks, "pages") else {}),
             **({"scannedPaper": True} if getattr(blocks, "scanned_paper", False) else {}),
             **({"paper": blocks.paper} if hasattr(blocks, "paper") else {}),
             **({"guide": blocks.guide} if hasattr(blocks, "guide") else {}),
