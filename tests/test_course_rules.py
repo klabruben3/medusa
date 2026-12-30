@@ -9,6 +9,14 @@ def source(text):
 
 
 class RulesTests(unittest.TestCase):
+    def test_assessment_import_retains_maximum_source_not_group_weight(self):
+        guide=source("STAT123 General Information 2026\nPM = 40% (8 weekly tests) + 60% (1 semester test)\n8 tests with a mark out of 10")
+        timetable=source("STAT123 2026\n01-Apr Lecture\n11:00-12:00 TEST 2 (SU 1.1)")
+        brief=reconcile([timetable,guide],True)
+        item=brief.assessments[0]
+        self.assertEqual((item.maxScore,item.weight),(10,-1))
+        self.assertEqual(brief.evidence[item.id].sources["maxScore"],[2])
+
     def test_schedule_groups(self):
         guide=source("STAT123 General Information 2026\nExam admission: Participation mark of at least 40%.\n"
             "PM = 45% (2 weekly tests) + 15% (1 Matlab quiz) + 40% (1 semester test)\n"

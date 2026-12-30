@@ -280,6 +280,7 @@ def supplemental(source):
 def reconcile(sources, assessment_only):
     modules, rows, codes, years, notes = [], {}, [], [], []
     group_rules = {}
+    rule_sources = []
     evidence = {}
     row_years = {}
     ignored = 0
@@ -382,6 +383,7 @@ def reconcile(sources, assessment_only):
                 if group_rules and incoming != group_rules:
                     reject("Participation categories disagree.")
                 group_rules=incoming
+                rule_sources.append(index)
             mod=result.module
             modules.append(mod)
             years.append(mod.addedYear)
@@ -434,6 +436,14 @@ def reconcile(sources, assessment_only):
             reject("No scheduled assessments were found. Add the assessment timetable.")
         for i,item in enumerate(entries):
             item.id=f"proposal-{i}"
+        if group_rules:
+            # Use the same verified group maxima as the module editor. Keep
+            # category weights separate and retain evidence for each mark.
+            link_groups(modules[0].model_copy(update={"assessments":entries}), group_rules, notes)
+            for k, entry in rows.items():
+                rule = group_rules.get(entry.category)
+                if rule and rule.maxScore and entry.maxScore == rule.maxScore:
+                    evidence[k]["maxScore"] = sorted(set(evidence[k].get("maxScore", [])) | set(rule_sources))
         metadata={entry.id:RowEvidence(sources=evidence[k],year=row_years[k],
             needsDate=not any((entry.date,entry.dateAvailable,entry.dateEnd)),needsCode=not code)
             for k,entry in rows.items()}

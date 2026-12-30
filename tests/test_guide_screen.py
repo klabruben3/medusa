@@ -52,9 +52,16 @@ class GuideTests(unittest.TestCase):
         self.assertEqual(err.exception.code, "conflicting_guide_rules")
 
     def test_other_paths_still_bounded(self):
-        for kwargs in ({}, {"assessment_only": True, "guide_review": True}):
+        with self.assertRaises(DocumentError) as err:
+            extract_source("file.pdf", guide())
+        self.assertEqual(err.exception.code, "too_many_pages")
+        # Assessment imports can use screened guide metadata alongside a timetable.
+        opts = dict(assessment_only=True, guide_review=True)
+        source, _ = extract_source("file.pdf", guide(), **opts)
+        self.assertIn("guide", source)
+        for data in (guide(title="--- 999"), guide(301)):
             with self.assertRaises(DocumentError) as err:
-                extract_source("file.pdf", guide(), **kwargs)
+                extract_source("file.pdf", data, **opts)
             self.assertEqual(err.exception.code, "too_many_pages")
 
     def test_no_guess_for_unrecognised_long_pdf(self):
