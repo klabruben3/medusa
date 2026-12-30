@@ -20,8 +20,13 @@ def select_pages(pdf, data, blocks, notes):
     if (re.search(r"(?i)\bexam (?:1st|2nd) opp\b", first)
             and re.search(r"\b[A-Z]{4}\s?\d{3}\b",first) and "Paper" in first
             and not re.search(r"\b20\d{2}\b",first) and not SCHEDULE.search(first)):
-        raise DocumentError("This exam paper has no confirmed date. Add a dated exam notice or timetable.",
-                            422, "exam_date_needed")
+        footer = next((line for line in first.splitlines()
+                       if re.search(r"(?i)\bexam (?:1st|2nd) opp\b",line)), "")
+        blocks.paper = (footer[:240]+"\n"+first)[:2100]
+        for line in blocks.paper.splitlines():
+            blocks.add(line,1)
+        notes.append("Undated exam paper. No sitting date was inferred from its filename.")
+        return set()
     if PAPER.search(first[:1600]) and not SCHEDULE.search(first[:1600]) and (
         re.search(r"(?i)type of assessment|duration|tydsduur|total marks|maximum marks|examiner", first[:1600])
         and re.search(r"\b[A-Z]{3,6} ?\d{3}\b", first[:1600])

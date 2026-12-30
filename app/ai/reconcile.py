@@ -1,6 +1,8 @@
 """Local evidence reconciliation. Never save, substitute a filename, or guess a year."""
 import re
 from datetime import date
+from .fragments import (fragment, tutorial_header, ReviewedBrief, RowEvidence, heading_year, present,
+                        evidence_note, incomplete_module, first_text, PRACTICE)
 from .course_rules import course, link_groups
 from .direct_schedule import direct_schedule, guide_draft, iso
 from .generate_module import AssessmentDraft
@@ -56,7 +58,7 @@ def scanned_header(text):
     return text, warnings
 
 
-def paper(text, scanned=False):
+def paper(text, scanned=False, allow_partial=False):
     text, review = scanned_header(text) if scanned else (text, [])
     header = " ".join(text.split())
     header = re.sub(r"\s*/\s*(?=(?:max|maks|time|tyd|duration|tydsduur|marks)\b)", " ", header, flags=re.I)
@@ -68,8 +70,12 @@ def paper(text, scanned=False):
     code = unique([a+b for a,b in re.findall(CODE, header)], "paper module codes")
     tests = re.findall(r"\b((?:class |semester |tutorial )?test|quiz|assignment)\s*(\d{1,2})\b", header[:950], re.I)
     name = unique([kind.title()+" "+n for kind,n in tests], "paper names")
-    if not name and re.search(r"\b(?:examination|exam)\b", header[:700], re.I):
+    if not name and re.search(r"\b(?:examination|exam)\b", header[:2100], re.I):
         opp = re.search(r"\b(1st|2nd|first|second) (?:exam(?:ination)? )?(?:opportunity|opp)\b",header,re.I)
+        sittings = {1 if v.lower() in ("1st","first") else 2 for v in re.findall(
+            r"\b(1st|2nd|first|second) (?:exam(?:ination)? )?(?:opportunity|opp)\b",header,re.I)}
+        if len(sittings)>1:
+            reject("Conflicting exam opportunities. Check the heading and footer.")
         if opp:
             name = "Exam " + ("1" if opp[1].lower() in ("1st","first") else "2")
     if not name and re.search(r"(?i)type of assessment/\s*class test\b",header[:600]):
@@ -77,7 +83,7 @@ def paper(text, scanned=False):
     if not code or not name:
         return None
     when = unique([full_date(m) for m in re.finditer(DATE, header[:1350])], "paper dates")
-    if not when:
+    if not when and not allow_partial:
         return None
     marks = unique([int(v) for v in re.findall(r"\b(?:max(?:imum)?(?: marks)?|maks|marks|total marks)\s*[:.]\s*([1-9]\d{0,3})\b",header[:1200],re.I)], "maximum marks")
     periods = set()
@@ -89,7 +95,7 @@ def paper(text, scanned=False):
     clock = unique([f"{int(h):02}:{minute}" for h,minute in re.findall(
         r"\b(?:time|tyd)\s*:\s*([01]?\d|2[0-3])[:h]([0-5]\d)",header[:1300],re.I)],"start times")
     kind = {"Exam":"exam","Assignment":"assignment","Quiz":"online-test","Semester":"semester-test"}.get(name.split()[0],"class-test")
-    return AssessmentDraft(code=code, conflicts=[], warnings=review+["Paper date only. Confirm this is the intended sitting."],
+    return AssessmentDraft(code=code, conflicts=[], warnings=review+["Confirm the date and intended sitting." if when else "No confirmed date. Check the intended sitting."],
         assessments=[AssessmentComponent(id="proposal-0",name=name,type=kind,date=when,time=clock,
                                          duration=f"{duration} min" if duration else None,weight=-1,maxScore=marks or -1)])
 
@@ -242,11 +248,26 @@ def supplemental(source):
 def reconcile(sources, assessment_only):
     modules, rows, codes, years, notes = [], {}, [], [], []
     group_rules = {}
+    evidence = {}
+    row_years = {}
+    ignored = 0
     extra = []
     for index, source in enumerate(sources,1):
         prefix=f"Document {index}"
+        opening = first_text(source).strip()
+        title = opening.partition("\n")[0]
+        if (PRACTICE.search(title[:220]) or re.search(
+                r"(?im)^\s*(?:memo(?:randum)?|solutions?|model answers?|antwoorde)\s*$",opening[:220])
+                or re.search(r"(?i)\b(?:mock|practice test|oefentoets)\b",opening[:220])) and not source.get("guide"):
+            if len(sources)==1:
+                return None
+            ignored += 1
+            notes.append(prefix+" · Practice or answer material excluded.")
+            continue
         try:
-            result = guide_draft(source["guide"]) if "guide" in source else weighted_plan(source)
+            result = guide_draft(source["guide"]) if "guide" in source else tutorial_header(source)
+            if not result:
+                result = weighted_plan(source)
             if not result:
                 result = course(source, schedule)
             if not result and not assessment_only:
@@ -257,6 +278,8 @@ def reconcile(sources, assessment_only):
                 result = paper(source["paper"], scanned=source.get("scannedPaper",False))
             if not result:
                 result = schedule(source)
+            if not result:
+                result = fragment(source, paper)
             if not result and len(sources)>1 and not assessment_only:
                 details = supplemental(source)
                 if details:
@@ -292,14 +315,22 @@ def reconcile(sources, assessment_only):
             codes.append(result.code)
         if len(sources)>1 and not codes[-1]:
             reject(f"{prefix} has no confirmed module code.")
-        if len(sources)>1 and not isinstance(result, ExtractionResult) and not any(
-                a.date or a.dateAvailable or a.dateEnd for a in entries):
-            reject(f"{prefix} has no confirmed academic year.")
+        source_year=mod.addedYear if isinstance(result,ExtractionResult) else heading_year(source)
+        if source_year:
+            years.append(source_year)
         for entry in entries:
             for d in (entry.date,entry.dateAvailable,entry.dateEnd):
                 if d:
                     years.append(int(d[:4]))
             key=re.sub(r"[^a-z0-9]","",entry.name.lower())
+            row_year=unique([source_year]+[int(d[:4]) for d in (entry.date,entry.dateAvailable,entry.dateEnd) if d],"activity years")
+            if len(sources)>1 and not row_year:
+                reject(f"{prefix} has no confirmed year. Review it separately before combining editions.")
+            row_years[key]=row_year
+            refs=evidence.setdefault(key,{})
+            for field in ["name"]+present(entry):
+                if index not in refs.setdefault(field,[]):
+                    refs[field].append(index)
             if key in rows:
                 old=rows[key]
                 if old.type!=entry.type:
@@ -314,19 +345,27 @@ def reconcile(sources, assessment_only):
             else:
                 rows[key]=entry.model_copy(deep=True)
     code=unique(codes,"module codes")
-    if len(sources)>1:
-        unique(years,"academic years")
+    unique(years,"academic years")
     entries=list(rows.values())
+    if ignored==len(sources):
+        return None
+    for k,item in rows.items():
+        if len(evidence[k]["name"])>1:
+            notes.append(evidence_note(item,evidence[k]))
     if assessment_only:
         if not entries:
             reject("No scheduled assessments were found. Add the assessment timetable.")
         for i,item in enumerate(entries):
             item.id=f"proposal-{i}"
-        return AssessmentDraft(code=code or "",assessments=entries,conflicts=[],warnings=notes)
+        metadata={entry.id:RowEvidence(sources=evidence[k],year=row_years[k],
+            needsDate=not any((entry.date,entry.dateAvailable,entry.dateEnd)),needsCode=not code)
+            for k,entry in rows.items()}
+        return ReviewedBrief(code=code or "",assessments=entries,conflicts=[],warnings=notes,evidence=metadata)
     if not modules:
         if entries:
-            raise DocumentError("Found assessment dates but no module guide. Add the guide or import into an existing module.",
-                                422, "guide_needed")
+            for i,entry in enumerate(entries):
+                entry.id=f"proposal-{i}"
+            return incomplete_module(code,years,entries,notes)
         return None
     base=modules[0]
     for other in modules[1:]:
