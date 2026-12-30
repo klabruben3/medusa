@@ -7,17 +7,27 @@ COVER = re.compile(
     r"(?:Faculty (?:of )?)?Natural and Agricultural Sciences "
     r"(?:Study guide|Module Overview Document) compiled by:")
 
+AF_COVER = re.compile(
+    r"^([A-Z]{4})\s?(\d{3})\s+(?:(?:AC|PVAC|PAC) )?([A-ZÀ-Ü &,-]{3,110}?) "
+    r"(?:Fakulteit (?:vir |van )?)?(?:Natuur-? en Landbouwetenskappe|Landbou-? en Natuurwetenskappe) "
+    r"(?:Studiegids|Module-oorsigdokument) (?:saamgestel|opgestel) deur:?", re.I)
+
 RULES = {
     "participationMin": (
+        r"(?:minimum deelnamepunt van |deelnamepunt van minstens |deelnamepunt van nie minder nie as )(\d{1,2})%",
+        r"participation mark of at least (\d{1,2})%",
         r"(?:minimum participation mark of|participation mark of not less than|"
         r"participation mark[: (]+a minimum of) (\d{1,2})%",
     ),
     "examMin": (
+        r"minimum eksamenpunt van (\d{1,2})%",
+        r"(?:exam|examination) mark of at least (\d{1,2})%",
         r"(?:minimum examination mark of|examination mark of not less than|"
         r"examination mark \(sub minimum of|examination: a sub-minimum of) (\d{1,2})%",
         r"sub-?minimum of (\d{1,2})% (?:to pass|in) the examination",
     ),
     "finalMin": (
+        r"minimum modulepunt van (\d{1,2})%",
         r"(?:minimum module mark of|module mark of not less than|final module mark of at least) (\d{1,2})%",
         r"sub-?minimum of (\d{1,2})% to pass the module",
     ),
@@ -31,8 +41,9 @@ def screen_guide(data, pdf):
     # copyright footer before the module heading.
     first = pdf.pages[0]
     cover = " ".join((first.extract_text() or "").split())
-    match = COVER.match(cover[:420])
-    years = set(re.findall(r"\b(20\d\d) edition\b", cover, re.I))
+    match = COVER.match(cover[:420]) or AF_COVER.match(cover[:420])
+    years = set(re.findall(r"\b(20\d\d)[ -](?:edition|uitgawe)\b", cover, re.I))
+    years.update(re.findall(r"\buitgawe[: ]+([12]\d{3})\b",cover,re.I))
     if not match or len(years) != 1:
         return None
     code = match[1] + match[2]
@@ -76,6 +87,10 @@ def screen_guide(data, pdf):
                     or re.search(r"participation mark \(50%\).{0,10}final examination mark \(50%\)", low)):
                 splits.add((50, 50))
                 found = True
+            for a,b in re.findall(r"deelnamepunt (?:tel |sal )?(?:dan )?(\d{1,3})%.{0,42}eksamenpunt (?:tel |sal )?(\d{1,3})%", low):
+                if int(a)+int(b)==100:
+                    splits.add((int(a),int(b)))
+                    found=True
             if found:
                 evidence.append(index+1)
     if not evidence:

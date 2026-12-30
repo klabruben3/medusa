@@ -137,7 +137,17 @@ class DocumentBlock(TypedDict):
     metadata: dict
 
 
+class GradeGroup(BaseModel):
+    label: str
+    weight: int = Field(ge=0, le=100)
+    count: Optional[int] = Field(default=None, gt=0)
+    best: Optional[int] = Field(default=None, gt=0)
+    maxScore: Optional[int] = Field(default=None, gt=0)
+    assessmentIds: List[str] = Field(default_factory=list)
+
+
 class ExtractionResult(BaseModel):
+    gradingGroups: Optional[List[GradeGroup]] = None
     module: Module
     warnings: List[str] = Field(default_factory=list)
 

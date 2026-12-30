@@ -78,6 +78,14 @@ def ocr(image, *, grid=False):
     import pytesseract
     if image.width * image.height > MAX_IMAGE_PIXELS:
         raise DocumentError("Image is too large to process safely.", 413, "image_too_large")
+    if os.name == "nt" and not os.getenv("TESSERACT_CMD"):
+        import shutil
+        if not shutil.which("tesseract"):
+            try:
+                from .windows_ocr import recognize
+                return recognize(image)
+            except (ImportError, RuntimeError, OSError, ValueError) as exc:
+                raise DocumentError("Local OCR unavailable. Use a searchable export.", 503, "ocr_unavailable") from exc
     if os.getenv("TESSERACT_CMD"):
         pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
     try:
@@ -207,7 +215,13 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
                         notes.append(f"Skipped blank page {number}.")
                         continue
                     try:
-                        blocks.ocr_text(ocr(raster), number)
+                        recognized = ocr(raster)
+                        blocks.ocr_text(recognized, number)
+                        if guide_review:
+                            blocks.pages[-1] = (number, recognized)
+                            if number == 1 and assessment_only:
+                                blocks.paper = recognized[:2100]
+                                blocks.scanned_paper = True
                     except DocumentError as exc:
                         if (not guide_review or exc.code not in ("ocr_unavailable", "ocr_failed")
                                 or not any(len(t.strip()) >= 80 for _, t in blocks.pages)):
@@ -216,6 +230,16 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
                                      "The draft covers readable pages only.")
                         continue
                 notes.append(f"{blocks.source}, page {number}: OCR was used; verify tables, dates and marks.")
+                continue
+            # Text-led slide decks use many vector lines and repeated background images.
+            # Keep the rows for rules, without constructing unrelated diagram tables.
+            if (guide_review and not assessment_only and blocks.pages
+                    and re.fullmatch(r"[A-Z]{4} ?\d{3}", blocks.pages[0][1].strip().split("\n")[0].strip())
+                    and len(pdf.pages) >= 8 and len(native.strip()) >= 35):
+                for line in native.splitlines():
+                    blocks.add(line, number)
+                if page.images:
+                    notes.append(f"Page {number} used searchable slide text. Check embedded images separately.")
                 continue
             tables = page.find_tables()
             regions = [(t.bbox[1], t.bbox[0], table_text(t.extract()), "table", "native", t.bbox) for t in tables]
@@ -330,7 +354,11 @@ def extract_source(name, data, mime=None, *, assessment_only=False, guide_review
                         blocks.ocr_text(summary, 1)
                         notes.append("Only single-line timetable summaries were read. Check longer rows separately.")
                 if not blocks.items:
-                    blocks.ocr_text(ocr(img), 1)
+                    recognized = ocr(img)
+                    blocks.ocr_text(recognized, 1)
+                    if assessment_only and guide_review and re.search(r"(?i)module ?code|modulekode",recognized[:1000]):
+                        blocks.paper=recognized[:2100]
+                        blocks.scanned_paper=True
             notes.append(f"{name}: OCR was used; verify tables, dates and marks.")
     except DocumentError:
         raise
@@ -343,6 +371,7 @@ def extract_source(name, data, mime=None, *, assessment_only=False, guide_review
     if not blocks.items:
         raise DocumentError("No readable text was found in the document.", 422, "empty_document")
     return {**({"pages": blocks.pages} if hasattr(blocks, "pages") else {}),
+            **({"scannedPaper": True} if getattr(blocks, "scanned_paper", False) else {}),
             **({"paper": blocks.paper} if hasattr(blocks, "paper") else {}),
             **({"guide": blocks.guide} if hasattr(blocks, "guide") else {}),
             "filename": name, "blocks": blocks.items,

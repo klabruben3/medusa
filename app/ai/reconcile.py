@@ -1,6 +1,7 @@
 """Local evidence reconciliation. Never save, substitute a filename, or guess a year."""
 import re
 from datetime import date
+from .course_rules import course, link_groups
 from .direct_schedule import direct_schedule, guide_draft, iso
 from .generate_module import AssessmentDraft
 from ..types.schema import AssessmentComponent, ExtractionResult, Module
@@ -24,21 +25,55 @@ def unique(values, field):
 def full_date(m):
     y, mo, d, d2, mo2, y2, d3, mo3, y3 = m.groups()
     if y3:
-        return iso(int(y3), d3, mo3)
+        return iso(int(y3), d3, {"okt":"oct","mei":"may","mrt":"mar","des":"dec"}.get(mo3[:3].lower(),mo3))
     return date(int(y or y2), int(mo or mo2), int(d or d2)).isoformat()
 
 
-def paper(text):
+def scanned_header(text):
+    """Restore a bilingual label pair and a complete vertical column, never isolated numbers."""
+    warnings = []
+    pair = re.compile(r"(?im)^(test|toets) +(\d{1,2})[ /]*\r?\n(test|toets) +(\d{1,2})[ /]*$")
+    def label(match):
+        left, a, right, b = match.groups()
+        if left.lower() == right.lower() or a == b:
+            return match[0]
+        if a != b+"1":
+            reject("The two test numbers disagree. Check the original paper.")
+        warnings.append(f"OCR read {left} {a} and {right} {b}. Verify the proposed test number {b} against the scan.")
+        return f"{left} {b}\n{right} {b}"
+    text = pair.sub(label, text)
+    column = re.search(
+        r"(?is)\b(?:tydsduur|duration)[:/].{0,24}\b(?:max|maks)[:/].{0,32}\b(?:date|datum)[:/]"
+        r".{0,30}\b(?:time|tyd):\s*\n(\d{1,3}) +(minutes?|hours?)/?\s*\n"
+        r"(?:(\d{1,3}) +(minute|uur)\s*\n)?([1-9]\d{0,3})\s*\n"
+        r"(\d\d/\d\d/20\d\d)\s*\n((?:[01]\d|2[0-3]):[0-5]\d)\b", text[:1500])
+    if column:
+        n,unit,n2,unit2,maximum,day,clock=column.groups()
+        if n2 and (n != n2 or (unit.lower().startswith("hour") != (unit2.lower()=="uur"))):
+            reject("The two durations disagree.")
+        text = text[:column.start()] + f"Duration: {n} {unit} Max: {maximum} Date: {day} Time: {clock} " + text[column.end():]
+        warnings.append("Confirm marks, duration and time read from the scanned column.")
+    return text, warnings
+
+
+def paper(text, scanned=False):
+    text, review = scanned_header(text) if scanned else (text, [])
     header = " ".join(text.split())
+    header = re.sub(r"\s*/\s*(?=(?:max|maks|time|tyd|duration|tydsduur|marks)\b)", " ", header, flags=re.I)
+    # Split bilingual table headers can place the value above the translated label.
+    header = re.sub(r"\b(max|maks|duration|tydsduur|time|tyd)\s*/\s*(?=\d)", r"\1: ", header, flags=re.I)
+    header = re.sub(r"\bTotal:\s*(\d+)\s+marks\b",r"Total marks: \1",header,flags=re.I)
     if re.search(r"\b(memo(?:randum)?|solutions?|practice|mock)\b", header[:550], re.I):
         return None
     code = unique([a+b for a,b in re.findall(CODE, header)], "paper module codes")
     tests = re.findall(r"\b((?:class |semester |tutorial )?test|quiz|assignment)\s*(\d{1,2})\b", header[:950], re.I)
     name = unique([kind.title()+" "+n for kind,n in tests], "paper names")
     if not name and re.search(r"\b(?:examination|exam)\b", header[:700], re.I):
-        opp = re.search(r"\b(1st|2nd|first|second) (?:exam(?:ination)? )?opportunity\b",header,re.I)
+        opp = re.search(r"\b(1st|2nd|first|second) (?:exam(?:ination)? )?(?:opportunity|opp)\b",header,re.I)
         if opp:
             name = "Exam " + ("1" if opp[1].lower() in ("1st","first") else "2")
+    if not name and re.search(r"(?i)type of assessment/\s*class test\b",header[:600]):
+        name="Class Test"
     if not code or not name:
         return None
     when = unique([full_date(m) for m in re.finditer(DATE, header[:1350])], "paper dates")
@@ -54,7 +89,7 @@ def paper(text):
     clock = unique([f"{int(h):02}:{minute}" for h,minute in re.findall(
         r"\b(?:time|tyd)\s*:\s*([01]?\d|2[0-3])[:h]([0-5]\d)",header[:1300],re.I)],"start times")
     kind = {"Exam":"exam","Assignment":"assignment","Quiz":"online-test","Semester":"semester-test"}.get(name.split()[0],"class-test")
-    return AssessmentDraft(code=code, conflicts=[], warnings=["Paper date only. Confirm this is the intended sitting."],
+    return AssessmentDraft(code=code, conflicts=[], warnings=review+["Paper date only. Confirm this is the intended sitting."],
         assessments=[AssessmentComponent(id="proposal-0",name=name,type=kind,date=when,time=clock,
                                          duration=f"{duration} min" if duration else None,weight=-1,maxScore=marks or -1)])
 
@@ -105,7 +140,7 @@ def schedule(source):
             current = iso(year,day[1],day[2]) if day else previous if clock else None
             previous = current if day else None
             test=re.search(r"\b(?:class )?test +(\d+)\b",line,re.I)
-            if current and test:
+            if current and test and not re.search(r"(?i)WIK/MIC",line):
                 units=re.search(r"(?:LE[_/]SU|SUs?|:)\s*([\d., &–-]+)",line[test.end():])
                 add("Class Test "+test[1],"class-test",current,number,
                     units[1].strip() if units else None,
@@ -206,17 +241,20 @@ def supplemental(source):
 
 def reconcile(sources, assessment_only):
     modules, rows, codes, years, notes = [], {}, [], [], []
+    group_rules = {}
     extra = []
     for index, source in enumerate(sources,1):
         prefix=f"Document {index}"
         try:
             result = guide_draft(source["guide"]) if "guide" in source else weighted_plan(source)
+            if not result:
+                result = course(source, schedule)
             if not result and not assessment_only:
                 result = direct_schedule([source],False)
             if not result:
                 result = direct_schedule([source],True)
             if not result and source.get("paper"):
-                result = paper(source["paper"])
+                result = paper(source["paper"], scanned=source.get("scannedPaper",False))
             if not result:
                 result = schedule(source)
             if not result and len(sources)>1 and not assessment_only:
@@ -239,6 +277,11 @@ def reconcile(sources, assessment_only):
             reject(f"{prefix} could not be matched. Upload it separately to avoid mixing courses.")
         notes.extend(f"{prefix} · {n}" for n in result.warnings)
         if isinstance(result,ExtractionResult):
+            if result.gradingGroups:
+                incoming={g.label:g for g in result.gradingGroups}
+                if group_rules and incoming != group_rules:
+                    reject("Participation categories disagree.")
+                group_rules=incoming
             mod=result.module
             modules.append(mod)
             years.append(mod.addedYear)
@@ -287,13 +330,29 @@ def reconcile(sources, assessment_only):
         return None
     base=modules[0]
     for other in modules[1:]:
-        if base.name.casefold()!=other.name.casefold():
+        if base.name==base.code:
+            base.name=other.name
+        if other.name!=other.code and base.name.casefold()!=other.name.casefold():
             reject("The module titles differ.")
         for field in ("semesterStart","semesterEnd","lecturer","email","office","consultationHours","examDate","examDateEnd"):
             value=unique([getattr(base,field),getattr(other,field)],field)
             if value is not None:
                 setattr(base,field,value)
-        for field in ("passRequirements","finalMarkFormula","participationFormula","hasExam"):
+        if base.passRequirements and other.passRequirements:
+            for attr in type(base.passRequirements).model_fields:
+                value=unique([getattr(mod.passRequirements,attr) for mod in (base,other)],attr)
+                setattr(base.passRequirements,attr,value)
+        elif other.passRequirements:
+            base.passRequirements=other.passRequirements
+        left,right=base.participationFormula,other.participationFormula
+        minimum=unique([left.minimumToPass,right.minimumToPass],"admission thresholds")
+        if minimum is not None:
+            left.minimumToPass=minimum
+        if left.components and right.components and left.components!=right.components:
+            reject("Participation formula components disagree.")
+        if not left.components:
+            left.components=right.components
+        for field in ("finalMarkFormula","hasExam"):
             a,b=getattr(base,field),getattr(other,field)
             if a is not None and b is not None and a!=b:
                 reject("The supplied grading rules differ.")
@@ -316,6 +375,7 @@ def reconcile(sources, assessment_only):
     if base.semesterStart and base.semesterEnd and base.semesterStart>=base.semesterEnd:
         reject("The semester dates are reversed.")
     base.assessments=entries
+    link_groups(base,group_rules,notes)
     if any(a.maxScore<0 or a.weight<0 for a in entries):
         notes.append("Enter missing marks and weights before saving. No participation formula was inferred from dates.")
-    return ExtractionResult(module=base,warnings=notes)
+    return ExtractionResult(module=base,warnings=notes,gradingGroups=list(group_rules.values()) or None)

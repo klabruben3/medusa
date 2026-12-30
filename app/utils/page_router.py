@@ -3,7 +3,7 @@ import re
 from .documents import DocumentError, MAX_PAGES, MAX_TEXT
 
 SCHEDULE = re.compile(r"\b(?:assessment plan|semester planning|semesterbeplanning|(?:planning|work|time|test|practical) ?schedule|timetable|due date|deadline)\b", re.I)
-PAPER = re.compile(r"\b(?:type of assessment|modulekode|module code|(?:class |semester |tutorial )?test\s*\d+|examination opportunity|exam opportunity)\b", re.I)
+PAPER = re.compile(r"\b(?:type of assessment|modulekode|module code|(?:class |semester |tutorial )?test\s*\d+|examination opportunity|exam opportunity|opportunity exam information|exam (?:1st|2nd) opp)\b", re.I)
 RELEVANT = re.compile(r"\b(?:exam\w*|assess\w*|marks?|test\w*|toets\w*|quiz\w*|assignments?|participation|grading|practical\w*|lecturer|office hours|contact details|semester|deadlines?|due dates?|study units?|module code|module information)\b", re.I)
 
 
@@ -15,6 +15,13 @@ def select_pages(pdf, data, blocks, notes):
     if len(pdf.pages) > MAX_PAGES and not SCHEDULE.search(first[:700]):
         raise DocumentError("This long PDF needs a recognizable guide or schedule. Upload the relevant pages separately.",
                             413, "too_many_pages")
+    # An undated question booklet is not evidence for a scheduled sitting.
+    # Avoid OCR of the question body when an explicit cover identifies only the paper.
+    if (re.search(r"(?i)\bexam (?:1st|2nd) opp\b", first)
+            and re.search(r"\b[A-Z]{4}\s?\d{3}\b",first) and "Paper" in first
+            and not re.search(r"\b20\d{2}\b",first) and not SCHEDULE.search(first)):
+        raise DocumentError("This exam paper has no confirmed date. Add a dated exam notice or timetable.",
+                            422, "exam_date_needed")
     if PAPER.search(first[:1600]) and not SCHEDULE.search(first[:1600]) and (
         re.search(r"(?i)type of assessment|duration|tydsduur|total marks|maximum marks|examiner", first[:1600])
         and re.search(r"\b[A-Z]{3,6} ?\d{3}\b", first[:1600])
@@ -48,9 +55,19 @@ def select_pages(pdf, data, blocks, notes):
                 raise DocumentError("Use a shorter guide or schedule.", 413, "text_too_large")
             if len(text.strip()) < 24:
                 sparse.append(number)
-            elif number == 1 or SCHEDULE.search(text) or RELEVANT.search(text):
+            elif number == 1 or SCHEDULE.search(text.replace("_", " ")) or RELEVANT.search(text) or re.search(r"(?i)studiegids_|study guide_", text):
                 chosen.add(number)
     if not chosen and len(sparse) > 6:
+        # A scan may still have a dated first-page paper header. Bound the work.
+        from .documents import render, ocr
+        with render(pdf.pages[0]) as raster:
+            header = ocr(raster)
+        if PAPER.search(header[:1600]) and re.search(r"\b[A-Z]{4} ?\d{3}\b", header[:1600]):
+            blocks.paper = header[:2100]
+            blocks.scanned_paper = True
+            blocks.ocr_text(blocks.paper, 1)
+            notes.append("Only the scanned cover was read. Check the date, sitting and marks against the image.")
+            return set()
         raise DocumentError("This scan needs a searchable export or just the cover and assessment pages.", 422, "scan_needs_selection")
     chosen.update(sparse[:6])
     if not chosen or len(chosen) > 40:
