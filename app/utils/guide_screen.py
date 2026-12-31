@@ -5,7 +5,7 @@ PAGE_LIMIT = 300
 COVER = re.compile(
     r"^([A-Z]{4}) ?(\d{3}) (?:(?:EC|PEC|PVMEC) )?([A-Z][A-Z &,-]{3,110}?) "
     r"(?:Faculty (?:of )?)?Natural and Agricultural Sciences "
-    r"(?:Study guide|Module Overview Document) compiled by:")
+    r"(?:Study guide|Module Overview Document|(?:MOD saamgestel deur \| )?MOD) compiled by:")
 
 AF_COVER = re.compile(
     r"^([A-Z]{4})\s?(\d{3})\s+(?:(?:AC|PVAC|PAC) )?([A-ZÀ-Ü &,-]{3,110}?) "
@@ -22,11 +22,12 @@ RULES = {
     "examMin": (
         r"minimum eksamenpunt van (\d{1,2})%",
         r"(?:exam|examination) mark of at least (\d{1,2})%",
-        r"(?:minimum examination mark of|examination mark of not less than|"
+        r"(?:minimum exam(?:ination)? mark of|examination mark of not less than|"
         r"examination mark \(sub minimum of|examination: a sub-minimum of) (\d{1,2})%",
         r"sub-?minimum of (\d{1,2})% (?:to pass|in) the examination",
     ),
     "finalMin": (
+        r"final mark of (\d{1,2})% (?:is|are) required to pass the module\b",
         r"minimum modulepunt van (\d{1,2})%",
         r"(?:minimum module mark of|module mark of not less than|final module mark of at least) (\d{1,2})%",
         r"sub-?minimum of (\d{1,2})% to pass the module",
@@ -68,7 +69,7 @@ def screen_guide(data, pdf):
             if len(text) < 30:
                 unreadable += 1
                 continue
-            if index and ("Study guide compiled by:" in text or "Module Overview Document compiled by:" in text):
+            if index and re.search(r"(?:Study guide|Module Overview Document|MOD) compiled by:", text):
                 return None
             if "%" not in text and "ratio" not in text.lower():
                 continue
@@ -79,6 +80,11 @@ def screen_guide(data, pdf):
                     for number in re.findall(pattern, low):
                         values[key].add(int(number))
                         found = True
+            for a, b in re.findall(r"participation mark and (?:the )?exam(?:ination)? mark in a "
+                                   r"(\d{1,3})\s*:\s*(\d{1,3}) ratio\b", low):
+                if int(a) + int(b) == 100:
+                    splits.add((int(a), int(b)))
+                    found = True
             for a, b in re.findall(r"participation mark will count (\d{1,3})% and the examination mark (\d{1,3})%", low):
                 splits.add((int(a), int(b)))
                 found = True

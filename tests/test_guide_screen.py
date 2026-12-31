@@ -26,6 +26,33 @@ def guide(pages=123, extra="", title="ALGEBRA II"):
 
 
 class GuideTests(unittest.TestCase):
+    def test_bilingual_overview_with_pass_rules_across_pages(self):
+        data = io.BytesIO()
+        pdf = Canvas(data)
+        for line in ("ABCD123 STATISTICS Faculty Natural and Agricultural Sciences",
+                     "MOD saamgestel deur | MOD compiled by: Staff 2025-uitgawe 2025 edition."):
+            pdf.drawString(20, 730 if line.startswith("ABCD") else 690, line)
+        pdf.showPage()
+        for _ in range(7):
+            pdf.drawString(20, 700, "Example exercise. Calculate the 75% quartile.")
+            pdf.showPage()
+        pdf.drawString(20, 700, "Admission requires a participation mark of at least 35%.")
+        pdf.showPage()
+        pdf.drawString(20, 700, "Participation mark and exam mark in a 50:50 ratio.")
+        pdf.drawString(20, 660, "A minimum exam mark of 40% and a final mark of 50% are required to pass the module.")
+        pdf.save()
+        for only in (False, True):
+            src, _ = extract_source("file.pdf", data.getvalue(), guide_review=True, assessment_only=only)
+            g = src["guide"]
+            self.assertEqual(g["thresholds"], dict(participationMin=35, examMin=40, finalMin=50))
+            self.assertEqual(tuple(g["weights"]), (50, 50))
+            self.assertEqual(g["evidence"], [9, 10])
+
+    def test_conflicting_ratio(self):
+        with self.assertRaises(DocumentError) as err:
+            extract_source("file.pdf", guide(3, "Participation mark and exam mark in a 50:50 ratio."), guide_review=True)
+        self.assertEqual(err.exception.code, "conflicting_guide_rules")
+
     def test_rules_at_end_and_no_ocr(self):
         with patch("app.utils.documents.ocr", side_effect=AssertionError):
             src, _ = extract_source("file.pdf", guide(), guide_review=True)

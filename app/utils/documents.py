@@ -184,7 +184,9 @@ def extract_pdf(data, blocks, notes, *, assessment_only=False, guide_review=Fals
         if not pdf.pages:
             raise DocumentError("The PDF contains no pages.", 422, "empty_document")
         selected = None
-        if guide_review and (not assessment_only or len(pdf.pages) > MAX_PAGES):
+        if guide_review and (not assessment_only or len(pdf.pages) > MAX_PAGES or
+                             (len(pdf.pages) > 8 and "MOD compiled by:" in
+                              " ".join((pdf.pages[0].extract_text() or "").split())[:420])):
             from .guide_screen import screen_guide
             guide = screen_guide(data, pdf)
             if guide:
